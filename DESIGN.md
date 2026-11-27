@@ -38,10 +38,10 @@ The private JSON-RPC design uses bounded, length-prefixed control frames on one 
 
 | Direction | Operation | Contract |
 | --- | --- | --- |
-| Client → core | `hello` | Negotiate the protocol version and return granted capabilities. A client can opt into the provider role. |
+| Client → core | `hello` | Request integer `version` and a `client` or `provider` role. The reply includes the accepted version and role, plus `grants.operations`, an array of operation names. An empty array grants no operations. The broker checks these grants on dispatch. |
 | Core → provider | `provider.describe` | Return the complete current command set with descriptions, required and optional parameters, and optional deadlines. An empty set is valid. |
 | Provider → core | `provider.commands_changed` | Invalidate the previous description. Core requests a fresh one from the same connection. |
-| Core → provider | `provider.invoke` | Deliver the command, validated arguments, and remaining local time budget. Return a bounded result or error. |
+| Core → provider | `provider.invoke` | The request params contain three required fields. `command` names the command, `args` is its JSON object of arguments, and `timeout_ms` is the remaining positive local time budget in milliseconds at dispatch. Return a bounded result or error. |
 | Client or provider → core | `muse.*` | Use the host pairing for granted chat, media and VM operations. A send returns the upstream acknowledgement with its correlation fields. A subscription signals readiness, yields SDK events, and reports interruption. |
 | Client or provider ↔ core | File transfer | Open an authorized upload or download. Correlate the pipe FD, completion, and cancellation with a transfer ID scoped to the control connection. |
 
@@ -232,6 +232,10 @@ A control frame is a four-byte unsigned **big-endian** length followed by exactl
 ### IDs and messages
 
 Each peer numbers outgoing requests in increasing order at enqueue time. IDs are strings containing `p` (client/provider) or `c` (core) followed by a positive decimal u64, without leading zeroes. Responses echo the request ID. **The open request ID is also the transfer handle** for the life of this connection. Later notifications carry it in `params.transfer`. Peers can reject reuse with a high-water mark and keep detailed records only for in-flight work. Ignore late or unknown cancel notifications without allocating state. A reconnect starts a new ID space.
+
+A provider at callback capacity returns `-32000` with `error.data.kind` set to `busy` before dispatch. A handler panic or a reply too large for one local frame returns `-32603` with kind `panic` or `too_large`. Either failure can follow a host-side effect. The broker preserves the error data for the caller. If even the bounded error reply cannot be queued, the connection closes.
+
+Ordinary Rust RPC calls default to a 30-second deadline that covers enqueue and reply. An expired call that was already queued keeps its ID reserved until its reply arrives or the connection closes. A negotiated peer can idle between frames. A stalled partial frame has a separate deadline. When an optional Rust notification receiver falls behind, it drains buffered events and closes. The client reports the interruption and dropped count while other RPCs continue.
 
 | Message | Required behavior |
 | --- | --- |

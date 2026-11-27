@@ -28,7 +28,10 @@ def _reject_constant(token):
 def _encode(message):
     if not isinstance(message, dict):
         raise WireError("expected an object")
-    data = json.dumps(message, allow_nan=False, separators=(",", ":")).encode()
+    try:
+        data = json.dumps(message, allow_nan=False, separators=(",", ":")).encode()
+    except (ValueError, TypeError, RecursionError) as exc:
+        raise WireError("invalid JSON frame") from exc
     if len(data) > MAX_FRAME:
         raise WireError("frame too large")
     return _LENGTH.pack(len(data)) + data
@@ -69,9 +72,10 @@ def _check_fd(message, fd, expected_direction):
             or result.get("fd") != expected_direction
             or "error" in message or "method" in message):
         raise WireError("descriptor and transfer response do not match")
-    access = fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE
+    flags = fcntl.fcntl(fd, fcntl.F_GETFL)
+    access = flags & os.O_ACCMODE
     direction = {os.O_RDONLY: "read", os.O_WRONLY: "write"}.get(access)
-    if (not stat.S_ISFIFO(os.fstat(fd).st_mode) or direction is None
+    if (flags & os.O_PATH or not stat.S_ISFIFO(os.fstat(fd).st_mode) or direction is None
             or expected_direction != direction):
         raise WireError("wrong pipe type or direction")
 
@@ -90,15 +94,18 @@ class _Reader:
 
     def read(self, sock):
         self.begin(sock)
-        while len(self.header) < _LENGTH.size:
-            chunk, _ = _read_chunk(sock, _LENGTH.size - len(self.header), False)
-            self.header.extend(chunk)
-        length, = _LENGTH.unpack(self.header)
-        if not 0 < length <= MAX_FRAME:
-            raise WireError("invalid frame length")
-        while len(self.body) < length:
-            chunk, _ = _read_chunk(sock, min(65536, length - len(self.body)), False)
-            self.body.extend(chunk)
+        try:
+            while len(self.header) < _LENGTH.size:
+                chunk, _ = _read_chunk(sock, _LENGTH.size - len(self.header), False)
+                self.header.extend(chunk)
+            length, = _LENGTH.unpack(self.header)
+            if not 0 < length <= MAX_FRAME:
+                raise WireError("invalid frame length")
+            while len(self.body) < length:
+                chunk, _ = _read_chunk(sock, min(65536, length - len(self.body)), False)
+                self.body.extend(chunk)
+        except EOFError as exc:
+            raise WireError("truncated control frame") from exc
         try:
             message = json.loads(self.body.decode("utf-8"), parse_constant=_reject_constant)
         except (ValueError, RecursionError) as exc:

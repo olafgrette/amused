@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 import unittest
 
-from amused.broker import serve_local
+from amused.broker import RpcError, serve_local
 from amused.wire import recv_frame_async, send_frame_async
 
 
@@ -44,6 +44,7 @@ class RustProviderTests(unittest.IsolatedAsyncioTestCase):
         return proc
 
     async def test_rust_provider_uses_broker_during_invoke(self):
+        before = len(os.listdir("/proc/self/fd"))
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "control.sock"
             exchange = asyncio.get_running_loop().create_future()
@@ -51,11 +52,32 @@ class RustProviderTests(unittest.IsolatedAsyncioTestCase):
             async def exercise(peer):
                 try:
                     desc = await peer.call("provider.describe", {})
-                    self.assertIn("test.echo", desc["commands"])
+                    self.assertEqual(desc, {"commands": {"test.echo": {
+                        "description": "Phase 2 interop echo command",
+                        "required": {"marker": {
+                            "type": "string",
+                            "description": "Nonempty marker echoed by test.echo",
+                        }},
+                        "optional": {},
+                    }}})
+                    with self.assertRaises(RpcError) as legacy:
+                        await peer.call("provider.invoke", {
+                            "command": "test.echo", "params": {}, "remaining_ms": 5000,
+                        })
+                    self.assertEqual(legacy.exception.code, -32602)
+                    self.assertEqual(str(legacy.exception),
+                                     "provider.invoke requires object 'args'")
                     result = await peer.call("provider.invoke", {
-                        "command": "test.echo", "params": {}, "remaining_ms": 5000,
+                        "command": "test.echo",
+                        "args": {"marker": "interop-marker"},
+                        "timeout_ms": 5000,
                     })
-                    self.assertEqual(result["status"], {"state": "unpaired"})
+                    self.assertEqual(result, {
+                        "status": {"state": "unpaired"},
+                        "args": {"marker": "interop-marker"},
+                        "marker": "interop-marker",
+                        "timeout_ms": 5000,
+                    })
                 except Exception as exc:
                     exchange.set_exception(exc)
                 else:
@@ -67,10 +89,38 @@ class RustProviderTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.wait_for(exchange, 10)
                 _, stderr = await asyncio.wait_for(proc.communicate(), 10)
                 self.assertEqual(proc.returncode, 0, stderr.decode())
+        self.assertEqual(len(os.listdir("/proc/self/fd")), before)
 
     async def test_out_of_order_pipes_and_invalid_rights(self):
-        for mode in ("fds", "malformed"):
-            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+        expected_errors = {
+            "extra": (
+                r"^p[23] open failed: wire protocol error: "
+                r"too many file descriptors \(2\) received on byte 0$"
+            ),
+            "missing": (
+                r"^p[23] open failed: wire protocol error: "
+                r"missing file descriptor on transfer\.open success response for p3$"
+            ),
+            "wrong-direction": (
+                r"^p[23] open failed: wire protocol error: "
+                r"received pipe access mode \(\d+\) does not match expected Read$"
+            ),
+            "opath": (
+                r"^p[23] open failed: wire protocol error: "
+                r"received descriptor is not a pipe \(FIFO\)$"
+            ),
+            "ended-before-open": (
+                r"^p[23] open failed: wire protocol error: "
+                r"transfer\.open response metadata mismatch: "
+                r"terminal event before open reply for p3$"
+            ),
+            "bad-ended-result": (
+                r"^invalid transfer\.ended params: "
+            ),
+        }
+        for case in ("fds", "fragmented", *expected_errors):
+            mode = "fds" if case in ("fds", "fragmented") else "malformed"
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
                 before = len(os.listdir("/proc/self/fd"))
                 path = Path(tmp) / "fixture.sock"
                 with socket.socket(socket.AF_UNIX) as server:
@@ -81,46 +131,146 @@ class RustProviderTests(unittest.IsolatedAsyncioTestCase):
                     async with asyncio.timeout(10):
                         sock, _ = await asyncio.get_running_loop().sock_accept(server)
                         with sock:
-                            await self._file_exchange(sock, mode)
+                            await self._file_exchange(sock, case, Path(tmp))
                         _, stderr = await proc.communicate()
-                if mode == "fds":
+                if case in ("fds", "fragmented"):
                     self.assertEqual(proc.returncode, 0, stderr.decode())
                 else:
-                    self.assertNotEqual(proc.returncode, 0)
-                    self.assertIn("too many file descriptors", stderr.decode())
+                    self.assertEqual(proc.returncode, 1)
+                    # A Rust FD leak also exits 1 and includes the original
+                    # error in its diagnostic. Require the anchored direct error.
+                    self.assertRegex(stderr.decode().strip(), expected_errors[case])
                 self.assertEqual(len(os.listdir("/proc/self/fd")), before)
 
-    async def _file_exchange(self, sock, mode):
+    async def test_provider_requires_negotiated_role_and_grants(self):
+        for result, reason in (
+            ({"version": 1, "grants": {"operations": []}}, "missing hello role"),
+            ({"version": 1, "role": "provider"}, "hello grants must be an object"),
+            ({"version": 1, "role": "client", "grants": {"operations": []}},
+             "unexpected hello role"),
+        ):
+            with self.subTest(reason=reason), tempfile.TemporaryDirectory() as tmp:
+                before = len(os.listdir("/proc/self/fd"))
+                path = Path(tmp) / "fixture.sock"
+                with socket.socket(socket.AF_UNIX) as server:
+                    server.bind(str(path))
+                    server.listen()
+                    server.setblocking(False)
+                    proc = await self.launch(path, "rpc")
+                    async with asyncio.timeout(5):
+                        conn, _ = await asyncio.get_running_loop().sock_accept(server)
+                        with conn:
+                            hello, _ = await recv_frame_async(conn)
+                            self.assertEqual(hello["method"], "hello")
+                            await send_frame_async(conn, {"jsonrpc": "2.0", "id": hello["id"],
+                                                          "result": result})
+                            _, stderr = await proc.communicate()
+                    self.assertEqual(proc.returncode, 1)
+                    self.assertTrue(stderr.decode().startswith("rpc connect/hello failed:"))
+                    self.assertIn(reason, stderr.decode())
+                self.assertEqual(len(os.listdir("/proc/self/fd")), before)
+
+    async def _send_raw(self, sock, data, fds=()):
+        """Send raw bytes (with optional SCM_RIGHTS on the first accepted chunk) on a nonblocking socket."""
+        view = memoryview(data)
+        ancillary = (
+            [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", fds))]
+            if fds else []
+        )
+        loop = asyncio.get_running_loop()
+        while view:
+            try:
+                sent = sock.sendmsg([view], ancillary) if ancillary else sock.send(view)
+            except BlockingIOError:
+                ready = loop.create_future()
+                fileno = sock.fileno()
+                loop.add_writer(
+                    fileno, lambda: None if ready.done() else ready.set_result(None)
+                )
+                try:
+                    await ready
+                finally:
+                    loop.remove_writer(fileno)
+                continue
+            self.assertGreater(sent, 0)
+            view = view[sent:]
+            ancillary = []
+
+    async def _file_exchange(self, sock, case, tmp_dir):
         hello, fd = await recv_frame_async(sock)
         self.assertIsNone(fd)
         self.assertEqual(hello["method"], "hello")
+        self.assertEqual(hello["params"], {"version": 1, "role": "provider"})
         await send_frame_async(sock, {"jsonrpc": "2.0", "id": hello["id"],
                                      "result": {"version": 1, "role": "provider",
-                                                "grants": {"operations": ["transfer.open"]}}})
+                                                "grants": {"operations": ["vm.download"]}}})
         opens = []
         for _ in range(2):
             msg, fd = await recv_frame_async(sock)
             self.assertIsNone(fd)
             self.assertEqual(msg["method"], "transfer.open")
             opens.append((msg["id"], msg["params"]["source"]["vm_path"]))
-        for rid, path in reversed(opens):
+        self.assertEqual(opens, [("p2", "two"), ("p3", "three")])
+        if case == "ended-before-open":
+            await send_frame_async(sock, {"jsonrpc": "2.0", "method": "transfer.ended",
+                                         "params": {"transfer": "p3", "status": "completed",
+                                                    "bytes": 5, "result": {}}})
+            return
+        for index, (rid, path) in enumerate(reversed(opens)):
+            first = index == 0
             reply = {"jsonrpc": "2.0", "id": rid, "result": {"transfer": rid, "fd": "read"}}
             body = json.dumps(reply).encode()
             prefix = struct.pack(">I", len(body))
             rfd, wfd = os.pipe()
-            with os.fdopen(rfd, "rb"), os.fdopen(wfd, "wb") as writer:
-                writer.write(path.encode())
-                writer.flush()
-                rights = [rfd, rfd] if mode == "malformed" else [rfd]
-                ancillary = [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", rights))]
-                if mode == "malformed":
-                    # Supply a complete valid frame. Only the extra FD is invalid.
-                    self.assertEqual(sock.sendmsg([prefix + body], ancillary), len(prefix) + len(body))
+            if case == "wrong-direction" and first:
+                # Pass the write end for a read reply. The real Python sender
+                # rejects this locally, so inject it by hand.
+                try:
+                    await self._send_raw(sock, prefix[:1], [wfd])
+                    await self._send_raw(sock, prefix[1:] + body)
+                finally:
+                    os.close(rfd)
+                    os.close(wfd)
+                return
+            if case == "opath" and first:
+                # Pass an O_PATH FIFO FD. Both real senders reject it locally.
+                fifo = tmp_dir / "opath.fifo"
+                os.mkfifo(fifo)
+                opath_fd = os.open(fifo, os.O_PATH | os.O_CLOEXEC)
+                try:
+                    await self._send_raw(sock, prefix[:1], [opath_fd])
+                    await self._send_raw(sock, prefix[1:] + body)
+                finally:
+                    os.close(opath_fd)
+                    os.close(rfd)
+                    os.close(wfd)
+                return
+            os.write(wfd, path.encode())
+            os.close(wfd)
+            try:
+                if case == "missing" and first:
+                    await send_frame_async(sock, reply)
                     return
-                self.assertEqual(sock.sendmsg([prefix[:1]], ancillary), 1)
-                for fragment in (prefix[1:2], prefix[2:], body[:7], body[7:]):
-                    await asyncio.get_running_loop().sock_sendall(sock, fragment)
-                    await asyncio.sleep(0)
-                await send_frame_async(sock, {"jsonrpc": "2.0", "method": "transfer.ended",
-                                             "params": {"transfer": rid, "status": "completed",
-                                                        "bytes": len(path), "result": {}}})
+                if case == "extra" and first:
+                    # Supply a complete valid frame. Only the extra FD is invalid.
+                    await self._send_raw(sock, prefix + body, [rfd, rfd])
+                    return
+                if case == "fragmented":
+                    await self._send_raw(sock, prefix[:1], [rfd])
+                    os.close(rfd)
+                    rfd = None
+                    for fragment in (prefix[1:2], prefix[2:], body[:7], body[7:]):
+                        await self._send_raw(sock, fragment)
+                        await asyncio.sleep(0)
+                else:
+                    # Legitimate handoff through the real Python wire sender.
+                    # Ownership of rfd passes to send_frame_async.
+                    owned_rfd, rfd = rfd, None
+                    await send_frame_async(sock, reply, fd=owned_rfd)
+            finally:
+                if rfd is not None:
+                    os.close(rfd)
+            ended_result = "not-an-object" if case == "bad-ended-result" and not first else {}
+            await send_frame_async(sock, {"jsonrpc": "2.0", "method": "transfer.ended",
+                                         "params": {"transfer": rid, "status": "completed",
+                                                    "bytes": len(path), "result": ended_result}})
