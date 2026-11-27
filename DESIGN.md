@@ -24,6 +24,8 @@ The separate shell runner preserves the chosen login account’s authority and k
 
 Host configuration maps Unix principals to allowed command namespaces and outbound Muse operations. The broker checks socket peer credentials on connect and checks grants on dispatch. A provider name identifies a route. Processes under the same UID share that UID’s grants. Separate service accounts can hold independent grants. Core reserves `system.run` and explicitly checks command membership before calling any executor. [Linux Unix socket credentials][unix] · [SDK executor dispatch][executor]
 
+For P3, `/etc/amused/operator` names the single trusted login account. Core resolves it to a UID on startup, grants it an ACL on the control socket, and advertises the operator operations to that peer. This grant includes main chat, side chats, permitted VM endpoints, media and local provider testing. Ordinary status access continues through the socket's existing owner and group. Changing or removing the operator setting takes effect on daemon restart and closes existing client connections. `AMUSED_OPERATOR_USER` provides the same setting for a development host.
+
 The upstream invocation handler receives a command name, arguments, and timeout. The SDK retains the upstream invocation ID and supplies no authenticated originating chat. Every Muse context permitted to invoke this gadget gets the same shell authority at the host. A side-chat ID selects a conversation for sends and subscriptions. [SDK invocation handler][invoke] · [Chat operations][chat]
 
 ## Local protocol and Rust SDK
@@ -55,7 +57,7 @@ A provider may call Muse during an invocation. It must return before waiting for
 
 Every provider command that consumes a VM file declares the same `source` argument in its command description. For example, the agent can pass `{"source": {"vm_path": "artwork/cover.png"}}` to display the image, save it to a project, or attach it to a message. The path is relative to the VM file root. The provider asks core to open an authorized download and reads the bytes from its pipe. Each provider defines any destination arguments its action needs, such as a project path or a channel ID. A display command can use its current display without a destination argument.
 
-An authorized local client, including a provider, can move a file of any content type. It opens its own local source or destination under its Unix credentials. Core checks the grant for the requested operation before creating the pipe. VM file access depends on server support. Each upstream operation retains its own size limits. Visibility of files generated in chat still needs verification. [SDK streaming and VM files][files]
+An authorized local client, including a provider, can move a file of any content type. It opens its own local source or destination under its Unix credentials. Core checks the grant for the requested operation before creating the pipe. VM file access depends on server support. Each upstream operation retains its own size limits. The P3 live check downloaded an image that Muse explicitly exported to this root. [SDK streaming and VM files][files]
 
 | Direction | FD passed to client | FD retained by core |
 | --- | --- | --- |
@@ -169,7 +171,7 @@ For example, a provider describes a required `source` as an `object` with a desc
 | 4. Provider → core → VM → provider | Inside the active invoke, the Rust handler calls `files.download(source)` on the same connection. Core reads `GET /fs/raw/artwork/T1/sticker.png`. The provider drains the read FD into staging and checks the terminal transfer result, content, and destination size limit. A missing or inaccessible file returns a tool error before any Discord post. |
 | 5. Provider → Discord → agent | The provider rechecks the ticket and send policy, then posts the text and file as a reply to `M1` in `C1`. Discord returns message ID `M2`. The provider records the receipt and returns `{"ticket":"T1","discord_message_id":"M2"}`; core delivers it to Muse as the command result. A repeated ticket resolves against this record. An uncertain Discord acknowledgement requires reconciliation before another post. |
 
-The normal flow needs an agent-visible ticket and a handler that can download while an invocation is pending. Neither a Discord channel ID nor a VM path occurs implicitly in a gadget callback. The generator must also produce a path readable through the device's VM file root. That last hop still needs live verification. [SDK invocation handler][invoke] · [SDK VM file operations][files]
+The normal flow needs an agent-visible ticket and a handler that can download while an invocation is pending. Neither a Discord channel ID nor a VM path occurs implicitly in a gadget callback. The generator must also produce a path readable through the device's VM file root. P3 verified this handoff for an explicitly exported PNG. [SDK invocation handler][invoke] · [SDK VM file operations][files]
 
 A side chat separates conversation history. If that chat can invoke the host gadget, content from Discord can still influence a call to the login user's shell or coding tools. Core receives no authenticated chat or Discord author on the invocation. Revoking a Discord user's access can stop a pending post at the provider, but cannot recall a host command already admitted. Any deployment requiring shell isolation for public Discord workers must establish which gadgets and tools those workers can reach. [SDK invocation handler][invoke]
 
@@ -274,6 +276,8 @@ For an upload of the three bytes `abc`, the producer writes those bytes to its F
 
 An empty VM file follows the same exchange with `bytes:0`. Source failure must close the writer and cancel the transfer. EOF on its own never approves a truncated upload. Every open and accepted transfer has a finite core deadline. A pipe, an unconfirmed EOF, or a stalled control writer cannot hold a slot indefinitely.
 
+P3 admits four concurrent transfers per peer and sixteen across the daemon. A transfer has a five-minute deadline. The daemon reserves from a shared 8 MiB budget for uploads it must stage before sending. The file limit is 256 MiB per transfer, each image or voice note has the SDK's 2 MiB limit, and TTS output is limited to 64 MiB. The CLI stages downloads beside their destination and publishes without replacing an existing file. That directory must support hard links.
+
 ### Cancellation and loss
 
 | Race | Observable outcome |
@@ -313,11 +317,13 @@ The first operator milestone is a phone chat running `id -u` on a paired host af
 
 ### Sequencing
 
-**Order.** P3 is the next implementation phase. Its first live check uses the paired host and built-in shell. P4 then uses the CLI to test provider publication. After P4, the VM file work in P6 can run alongside P5. Headless commissioning in P7 depends only on P1.
+**P3 acceptance, 2026-11-27.** The installed wheel had SHA-256 prefix `27d5552f41c9`. The upgraded service registered with the existing gadget identity. The installed CLI opened a fresh UUID side chat. Muse returned the value of a private temporary file whose path was supplied in the prompt, passing the built-in shell challenge. Muse also acknowledged a 123-byte PNG with text. A separate VM upload and download returned the original 123 bytes with a matching SHA-256. Muse identified the blue and orange checkerboard and exported a newly generated image to a relative VM path. The installed CLI downloaded the 1,574,949-byte PNG from that path. Its SHA-256 matched the digest Muse reported.
+
+**Order.** P4 uses the installed operator CLI to test live provider publication. After P4, the provider file work in P6 can run alongside P5. Headless commissioning in P7 depends only on P1.
 
 **Decisions at phase boundaries.** In P3, define the caller UID's allowed operations and chat destinations, then set transfer quotas and deadlines before exposing file and media commands. In P4, extend those grants to provider namespaces and settle reload behavior and overlapping command claims. Set publication timing from observed SDK reconnect behavior. In P7, prove atomic import and token-rotation fencing on the target before wiring up the laptop.
 
-**Live checks.** As soon as a paired test host is available, send a small image with text, then have Muse generate a second image and attempt to read that exact path through the device endpoint. Record chat acceptance, VM endpoint access, and generated-file visibility separately. A missing generated file changes the provider's attachment promise. Ordinary pipe transfers and the rest of the core can still be verified with known VM files. Use an isolated target for the remote-pairing recovery check.
+**Live checks.** On a new VM backend, send a small image with text, then have Muse generate a second image and attempt to read that exact path through the device endpoint. Record chat acceptance, VM endpoint access, and generated-file visibility separately. A missing generated file changes the provider's attachment promise. Ordinary pipe transfers and the rest of the core can still be verified with known VM files. Use an isolated target for the remote-pairing recovery check.
 
 **Repository layout.** The workspace contains two sibling Git repositories. `amused/` owns this design, the wire contract, the Python daemon and CLI in `src/amused/`, the systemd units, and the cross-language suite in `tests/interop/`. `amused-sdk-rs/` owns the `amused-sdk` Rust crate for clients and providers, its conformance tests, and the executable test peer. Each repository has its own dependency lockfile.
 

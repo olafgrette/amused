@@ -10,6 +10,7 @@ from pathlib import Path
 import socket
 import stat
 import struct
+import subprocess
 import time
 
 from .listener import accept_retry_delay
@@ -28,6 +29,10 @@ class RpcError(Exception):
         super().__init__(message)
         self.code = code
         self.data = data
+
+
+class PeerWriteError(ConnectionError):
+    """No further frame can be written safely on this socket."""
 
 
 def _request(rid, method, params):
@@ -62,20 +67,96 @@ def _peer_number(rid):
 class Peer:
     """The sole socket reader resolves replies independently of provider handlers."""
 
-    def __init__(self, sock, status, can_provide, *, operations=SUPPORTED_OPERATIONS):
+    def __init__(self, sock, status, can_provide, *, operations=SUPPORTED_OPERATIONS, api=None):
         self.socket = sock
         self.status = status
         self.can_provide = can_provide
-        self.operations = SUPPORTED_OPERATIONS.intersection(operations)
+        self.api = api
+        supported = api.operations if api else SUPPORTED_OPERATIONS
+        self.operations = supported.intersection(operations)
         self.role = None
         self.write_lock = asyncio.Lock()
         self.pending = {}
         self.core_number = 0
         self.peer_number = 0
+        self.tasks = set()
+        self.transfers = None
+        self.awaiting_reply = set()
+        self.closed = False
 
-    async def _write(self, message):
-        async with asyncio.timeout(IO_TIMEOUT), self.write_lock:
-            await send_frame_async(self.socket, message)
+    def session(self):
+        if self.api is None or self.closed:
+            raise RpcError(-32004, "no registered Muse session", {"kind": "unavailable"})
+        return self.api.session()
+
+    def spawn(self, coro):
+        if self.closed:
+            coro.close()
+            raise PeerWriteError("control connection closed")
+        if len(self.tasks) >= MAX_PENDING_CALLS:
+            coro.close()
+            raise RpcError(-32000, "peer capacity reached", {"kind": "busy"})
+        task = asyncio.create_task(coro)
+        self.tasks.add(task)
+        task.add_done_callback(self._task_finished)
+        return task
+
+    def _task_finished(self, task):
+        self.tasks.discard(task)
+        if not task.cancelled() and (exc := task.exception()) is not None:
+            LOG.debug("local peer operation ended (%s)", type(exc).__name__)
+            # A writer failure can strand other requests with a partial frame.
+            with contextlib.suppress(OSError):
+                self.socket.shutdown(socket.SHUT_RDWR)
+
+    async def _write(self, message, fd=None):
+        try:
+            async with asyncio.timeout(IO_TIMEOUT), self.write_lock:
+                handoff, fd = fd, None
+                try:
+                    await send_frame_async(self.socket, message, handoff)
+                except (OSError, asyncio.CancelledError) as exc:
+                    with contextlib.suppress(OSError):
+                        self.socket.shutdown(socket.SHUT_RDWR)
+                    if isinstance(exc, asyncio.CancelledError):
+                        raise
+                    raise PeerWriteError("control writer interrupted") from exc
+        finally:
+            if fd is not None:
+                os.close(fd)
+
+    async def reply(self, rid, result, fd=None):
+        await self._write({"jsonrpc": "2.0", "id": rid, "result": result}, fd)
+        self.awaiting_reply.discard(rid)
+
+    async def error(self, rid, code, message, data=None):
+        error = {"code": code, "message": message}
+        if data is not None:
+            error["data"] = data
+        await self._write({"jsonrpc": "2.0", "id": rid, "error": error})
+
+    async def notify(self, method, params):
+        await self._write({"jsonrpc": "2.0", "method": method, "params": params})
+
+    async def _run_operation(self, rid, method, params):
+        self.awaiting_reply.add(rid)
+        try:
+            await self.api.handle(self, rid, method, params)
+        except PeerWriteError:
+            raise
+        except RpcError as exc:
+            if rid in self.awaiting_reply:
+                await self.error(rid, exc.code, str(exc), exc.data)
+        except WireError as exc:
+            # Local reply encoding failed before reaching the socket.
+            if rid in self.awaiting_reply:
+                await self.error(rid, -32603, str(exc), {"kind": "invalid_result"})
+        except Exception as exc:
+            LOG.error("operator method %s raised %s", method, type(exc).__name__)
+            if rid in self.awaiting_reply:
+                await self.error(rid, -32603, "operator method failed", {"kind": "internal"})
+        finally:
+            self.awaiting_reply.discard(rid)
 
     async def call(self, method, params, *, timeout=IO_TIMEOUT):
         if self.role != "provider":
@@ -134,8 +215,8 @@ class Peer:
                 raise WireError("hello required before notifications")
             if not isinstance(message.get("params", {}), dict):
                 raise WireError("notification params must be an object")
-            # No operation in this milestone consumes peer notifications.
-            # Late transfer controls and unknown notifications have no reply.
+            if self.transfers and message["method"] in ("transfer.cancel", "transfer.source_done"):
+                self.transfers.control(message["method"], message.get("params", {}))
             return
         number = _peer_number(rid)
         if number <= self.peer_number:
@@ -143,7 +224,19 @@ class Peer:
         self.peer_number = number
         reply = {"jsonrpc": "2.0", "id": rid}
         try:
-            reply["result"] = self._dispatch(message["method"], message.get("params", {}))
+            method = message["method"]
+            params = message.get("params", {})
+            if self.role and self.api and method in self.api.methods:
+                if not isinstance(params, dict):
+                    raise RpcError(-32602, "expected an object for params")
+                if method == "transfer.open":
+                    self.api.start_transfer(self, rid, params)
+                else:
+                    if method not in self.operations:
+                        raise RpcError(-32003, "operation denied", {"kind": "denied"})
+                    self.spawn(self._run_operation(rid, method, params))
+                return
+            reply["result"] = self._dispatch(method, params)
         except RpcError as exc:
             reply["error"] = {"code": exc.code, "message": str(exc)}
             if exc.data is not None:
@@ -174,22 +267,23 @@ class Peer:
         return self.status()
 
     def disconnected(self):
+        self.closed = True
         for future in self.pending.values():
             if not future.done():
                 future.cancel()
 
 
-async def _handle(sock, status, provider_uids, on_provider):
+async def _handle(sock, uid, status, provider_uids, on_provider, api=None, operator_uid=None):
     with sock:
-        creds = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("iII"))
-        _, uid, _ = struct.unpack("iII", creds)
-        peer = Peer(sock, status, uid in provider_uids and on_provider is not None)
+        operator = api is not None and uid == operator_uid
+        peer = Peer(sock, status, operator or uid in provider_uids and on_provider is not None,
+                    operations=api.operations if operator else SUPPORTED_OPERATIONS, api=api)
         service = None
         try:
             async with asyncio.timeout(IO_TIMEOUT):
                 while peer.role is None:
                     await peer.read_one()
-            if peer.role == "provider":
+            if peer.role == "provider" and on_provider is not None:
                 async def run_provider():
                     try:
                         await on_provider(peer)
@@ -207,6 +301,19 @@ async def _handle(sock, status, provider_uids, on_provider):
             LOG.debug("local peer closed (%s)", type(exc).__name__)
         finally:
             peer.disconnected()
+            with contextlib.suppress(OSError):
+                sock.shutdown(socket.SHUT_RDWR)
+            tasks = list(peer.tasks)
+            for task in tasks:
+                task.cancel()
+            if tasks:
+                _, pending = await asyncio.wait(tasks, timeout=IO_TIMEOUT)
+                for task in pending:
+                    task.cancel()
+                if pending:
+                    LOG.warning("%d operator tasks exceeded their cleanup deadline", len(pending))
+            if peer.transfers:
+                await peer.transfers.close()
             if service:
                 # Deliver a final reply even if EOF followed in the same read cycle.
                 await asyncio.sleep(0)
@@ -217,7 +324,7 @@ async def _handle(sock, status, provider_uids, on_provider):
 
 
 @contextlib.contextmanager
-def _listener(path):
+def _listener(path, operator_uid=None):
     # Hold the lock through cleanup. A second daemon must not unlink a live socket.
     lock = os.open(str(path) + ".lock", os.O_CREAT | os.O_NOFOLLOW | os.O_RDWR, 0o600)
     try:
@@ -238,6 +345,12 @@ def _listener(path):
             sock.bind(str(path))
             try:
                 path.chmod(0o660)
+                if operator_uid is not None and operator_uid != os.geteuid():
+                    try:
+                        subprocess.run(["setfacl", "-m", f"u:{operator_uid}:rw", "--", path],
+                                       check=True, timeout=5)
+                    except (OSError, subprocess.SubprocessError) as exc:
+                        LOG.error("could not grant operator socket access: %s", exc)
                 sock.listen()
                 sock.setblocking(False)
                 yield sock
@@ -248,13 +361,17 @@ def _listener(path):
 
 
 @contextlib.asynccontextmanager
-async def serve_local(path, status_callback, *, provider_uids=(), on_provider=None):
+async def serve_local(path, status_callback, *, provider_uids=(), on_provider=None,
+                      api=None, operator_uid=None):
     """Serve status to peers admitted by the socket ACL. Provider access is opt-in."""
     path = Path(path)
     clients = set()
-    with _listener(path) as listener:
+    with _listener(path, operator_uid) as listener:
+        status_only = set()
+
         def finished(task):
             clients.discard(task)
+            status_only.discard(task)
             if not task.cancelled() and task.exception() is not None:
                 LOG.error("local peer handler failed (%s)", type(task.exception()).__name__)
 
@@ -265,11 +382,22 @@ async def serve_local(path, status_callback, *, provider_uids=(), on_provider=No
                 except OSError as exc:
                     await asyncio.sleep(accept_retry_delay(exc))
                     continue
-                if len(clients) >= MAX_CONNECTIONS:
+                # Keep operator capacity available when status peers stay idle.
+                try:
+                    _, uid, _ = struct.unpack("iII", sock.getsockopt(
+                        socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("iII")))
+                except OSError:
                     sock.close()
                     continue
-                task = asyncio.create_task(_handle(sock, status_callback, provider_uids, on_provider))
+                limited = operator_uid is not None and uid != operator_uid
+                if len(clients) >= MAX_CONNECTIONS or (limited and len(status_only) >= MAX_CONNECTIONS // 2):
+                    sock.close()
+                    continue
+                task = asyncio.create_task(_handle(sock, uid, status_callback, provider_uids, on_provider,
+                                                   api, operator_uid))
                 clients.add(task)
+                if limited:
+                    status_only.add(task)
                 task.add_done_callback(finished)
 
         try:

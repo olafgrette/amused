@@ -1,0 +1,288 @@
+#!/usr/bin/env bash
+# Upgrade the Python package on an existing paired host. Never open SDK state.
+#
+# A copy of the live environment is taken first. The wheel is installed
+# in place only under traps that restore that copy on any failed step or
+# on INT/TERM (a copied venv is only ever run from its real location).
+# Exactly one previous release is kept, at <root>/opt/amused-previous.
+#
+# An active runner keeps its loaded code across broker upgrades. To refresh a
+# runner that predates a runner fix, use a separate maintenance window:
+# 1. Pause shell submissions and wait for outstanding calls to finish. Check
+#    for an idle runner before stopping the broker. As root, substitute the
+#    runner login for LOGIN and run
+#      unit="amused-shell@$(systemd-escape -- LOGIN).service"
+#      systemctl show -p MainPID -p TasksCurrent "$unit"
+#      ss -xapn
+#    An idle active runner has one task (its main PID), no connected runner
+#    sockets and zero Recv-Q on its listener, normally /run/amused-shell.sock.
+# 2. If idle, stop amused.service to close broker admission. Leave the runner
+#    socket active and repeat the systemctl show and ss checks.
+# 3. If still idle, run "systemctl stop $unit". The next call activates the installed
+#    runner. If work remains or idleness is uncertain, defer the runner stop.
+#    Start amused.service again before resuming submissions in either case.
+#
+# AMUSED_UPGRADE_ROOT prefixes every managed path (offline stub testing)
+# and waives the root check; AMUSED_UPGRADE_SERVICE_USER names the daemon
+# account (default: amused).
+set -euo pipefail
+
+root=${AMUSED_UPGRADE_ROOT:-}
+service_user=${AMUSED_UPGRADE_SERVICE_USER:-amused}
+install_dir="$root/opt/amused"
+previous_dir="$root/opt/amused-previous"
+operator_dir="$root/etc/amused"
+operator_file="$operator_dir/operator"
+health_deadline_s=${AMUSED_UPGRADE_HEALTH_DEADLINE_S:-60}
+if [[ ! $health_deadline_s =~ ^[0-9]+$ || $health_deadline_s == 0 ]]; then
+    echo 'AMUSED_UPGRADE_HEALTH_DEADLINE_S must be a positive number of seconds.' >&2
+    exit 2
+fi
+
+if [[ $# != 2 || ( -z $root && $EUID != 0 ) ]]; then
+    echo 'Usage: sudo bash systemd/upgrade-paired-host /absolute/amused-*.whl LOGIN' >&2
+    exit 2
+fi
+if [[ -n $root && $root != /* ]]; then
+    echo 'AMUSED_UPGRADE_ROOT must be an absolute path.' >&2
+    exit 2
+fi
+wheel=$(realpath -e -- "$1")
+operator=$2
+if [[ $(basename -- "$wheel") != amused-*.whl || ! -f $wheel ]]; then
+    echo 'Expected an AMuseD wheel.' >&2
+    exit 2
+fi
+
+# Exact non-root login account: it must exist under this exact name, must
+# not be root, and must have a real login shell and home directory.
+if ! operator_uid=$(id -u -- "$operator" 2>/dev/null); then
+    echo 'Expected an existing shell runner login account.' >&2
+    exit 2
+fi
+if [[ $operator_uid == 0 ]]; then
+    echo 'Expected a non-root shell runner login account.' >&2
+    exit 2
+fi
+if ! passwd_line=$(getent passwd -- "$operator"); then
+    echo 'Expected an existing shell runner login account.' >&2
+    exit 2
+fi
+operator_home=$(cut -d: -f6 <<<"$passwd_line")
+operator_shell=$(cut -d: -f7 <<<"$passwd_line")
+if [[ ${passwd_line%%:*} != "$operator" || -z $operator_home
+      || $operator_shell == */nologin || $operator_shell == */false ]]; then
+    echo 'Expected a login account with a real shell.' >&2
+    exit 2
+fi
+
+for tool in systemctl systemd-escape runuser timeout setfacl uv getent install flock cmp stat; do
+    command -v "$tool" >/dev/null
+done
+test -x "$install_dir/bin/amused"
+test -x "$install_dir/bin/python"
+exec 9>"$root/opt/.amused-deploy.lock"
+flock -n 9 || { echo 'An AMuseD upgrade is already in progress.' >&2; exit 1; }
+if [[ -L $previous_dir || ( -e $previous_dir && ! -f $previous_dir/.amused-upgrade-backup ) ]]; then
+    echo "Existing unmanaged backup at $previous_dir; refusing to replace it." >&2
+    exit 1
+fi
+systemctl is-active --quiet "amused-shell@$(systemd-escape -- "$operator").socket"
+systemctl is-active --quiet amused.service
+
+# The operator grant is immutable: refuse a different login, never rewrite it.
+operator_existed=0
+if [[ -e $operator_file || -L $operator_file ]]; then
+    runuser -u "$service_user" -- /usr/bin/python3 -I -c '
+import os, stat, sys
+
+# Inspect the inode before opening it for I/O, including FIFOs and devices.
+fd = os.open(sys.argv[1], os.O_PATH | os.O_NOFOLLOW)
+info = os.fstat(fd)
+if (not stat.S_ISREG(info.st_mode) or info.st_mode & 0o022
+        or info.st_uid not in (0, os.geteuid()) or info.st_size > 256):
+    sys.exit("Unsafe operator grant.")
+with open(f"/proc/self/fd/{fd}", "rb") as grant:
+    if grant.read(257).decode("utf-8").strip() != sys.argv[2]:
+        sys.exit("An operator grant already exists for another login.")
+' "$operator_file" "$operator"
+    operator_existed=1
+fi
+
+# Read a status JSON document on stdin; succeed only when it reports the
+# expected node as registered. Accepts a bare status or an RPC envelope.
+status_matches() {
+    /usr/bin/python3 -I -c '
+import json, sys
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    sys.exit(1)
+result = data.get("result", data) if isinstance(data, dict) else None
+if not isinstance(result, dict):
+    sys.exit(1)
+node = result.get("node_id")
+if result.get("registered") is not True or not isinstance(node, str) or not node:
+    sys.exit(1)
+if sys.argv[1] and node != sys.argv[1]:
+    sys.exit(1)
+print(node)
+' "$1"
+}
+
+# Capture the existing registered node id before any mutation, bounded.
+if ! before_status=$(runuser -u "$service_user" -- timeout 10 \
+        "$install_dir/bin/amused" status 2>/dev/null); then
+    echo 'The existing service did not report its status; refusing to upgrade.' >&2
+    exit 1
+fi
+if ! expected_node=$(printf '%s' "$before_status" | status_matches ''); then
+    echo 'The existing gadget is not registered; refusing to upgrade.' >&2
+    exit 1
+fi
+
+work=$(mktemp -d "$root/opt/.amused-upgrade.XXXXXXXX")
+service_stopped=0
+swapped=0
+grant_stage=''
+grant_permissions=''
+
+unchanged_grant() {
+    # Read through the private hard link, even if the public name changes.
+    [[ ! -L $1 && $1 -ef $grant_stage/new &&
+       $(stat -c '%u:%g:%a' -- "$grant_stage/new") == "$grant_permissions" ]] &&
+        cmp -s -- "$grant_stage/new" - <<<"$operator"
+}
+
+abort_upgrade() {
+    local code=$1 reason=$2 detached="$grant_stage/detached"
+    trap - ERR INT TERM
+    set +e
+    echo "Upgrade failed ($reason)." >&2
+    if [[ $swapped == 1 ]]; then
+        if ! systemctl stop amused.service ||
+           ! mv -T "$install_dir" "$work/failed-env" ||
+           ! mv -T "$work/previous" "$install_dir"; then
+            echo "Could not restore $install_dir. Inspect $work before restarting the service." >&2
+            exit 1
+        fi
+        echo 'Previous package restored.' >&2
+    fi
+    if [[ -n $grant_stage ]]; then
+        # A concurrent editor may replace the grant even between our inode
+        # check and rename. Inspect the detached entry before deleting it.
+        if [[ ! -e $detached && ! -L $detached ]] && unchanged_grant "$operator_file" &&
+           mv -nT -- "$operator_file" "$detached"; then
+            if unchanged_grant "$detached"; then
+                rm -- "$detached"
+            else
+                mv -nT -- "$detached" "$operator_file"
+            fi
+        fi
+        # Restart only after the grant we introduced is no longer public.
+        if unchanged_grant "$operator_file"; then
+            echo "Could not withdraw $operator_file. amused.service remains stopped." >&2
+            echo "Inspect the published grant and its private link at $grant_stage/new before restarting." >&2
+            exit 1
+        fi
+        rm -f -- "$grant_stage/new"
+        if [[ -e $detached || -L $detached ]]; then
+            echo "Operator grant retained at $detached. Inspect it alongside $operator_file." >&2
+        else
+            rmdir -- "$grant_stage"
+        fi
+    fi
+    if [[ $swapped == 1 || $service_stopped == 1 ]]; then
+        if ! systemctl start amused.service >/dev/null 2>&1; then
+            echo 'Rollback could not restart amused.service; manual recovery is required.' >&2
+            echo "Inspect the restored package at $install_dir and staging at $work." >&2
+            exit 1
+        fi
+    fi
+    if [[ $swapped == 1 ]]; then
+        echo "Failed package retained at $work/failed-env." >&2
+    else
+        rm -rf -- "$work"
+        echo 'The live service and package were not changed.' >&2
+    fi
+    exit "$code"
+}
+trap 'abort_upgrade 1 failed-step' ERR
+trap 'abort_upgrade 130 interrupt' INT
+trap 'abort_upgrade 143 termination' TERM
+
+# Copy the working environment, then install and check in place under
+# the traps above. From here on, abort restores the copy.
+cp -a -- "$install_dir" "$work/previous"
+service_stopped=1
+systemctl stop amused.service
+swapped=1
+# The daemon and login account need to read the package. Copy from a fresh
+# extraction to avoid inheriting permissions or links to a private uv cache.
+(
+    umask 022
+    exec uv pip install --offline --no-cache --link-mode copy --no-deps --reinstall \
+        --python "$install_dir/bin/python" "$wheel"
+)
+runuser -u "$service_user" -- timeout 15 env PYTHONDONTWRITEBYTECODE=1 \
+    "$install_dir/bin/amused" sdk list --json >/dev/null
+if [[ $operator_existed == 0 ]]; then
+    # The mode applies only to a new /etc/amused. Keep existing directory modes.
+    # shellcheck disable=SC2174
+    mkdir -p -m 0755 -- "$operator_dir"
+    grant_stage=$(mktemp -d "$operator_dir/.operator.XXXXXXXX")
+    install -m 0644 -- /dev/stdin "$grant_stage/new" <<<"$operator"
+    grant_permissions=$(stat -c '%u:%g:%a' -- "$grant_stage/new")
+    # Publish the complete grant on its own filesystem only if the name is free.
+    ln -T -- "$grant_stage/new" "$operator_file"
+fi
+systemctl start amused.service
+
+# One bounded wall-clock deadline: the new operator must reach the same
+# registered gadget through the raw CLI.
+deadline=$((SECONDS + health_deadline_s))
+healthy=0
+last_reply=''
+while (( SECONDS < deadline )); do
+    remaining=$((deadline - SECONDS))
+    if reply=$(runuser -u "$operator" -- timeout "$remaining" \
+            "$install_dir/bin/amused" rpc call status.get --params '{}' 2>/dev/null) \
+            && node=$(printf '%s' "$reply" | status_matches "$expected_node"); then
+        remaining=$((deadline - SECONDS))
+        if (( remaining > 0 )) && identity=$(runuser -u "$operator" -- timeout "$remaining" \
+                "$install_dir/bin/amused" sdk identity 2>/dev/null) \
+                && /usr/bin/python3 -I -c 'import json,sys; sys.exit(json.load(sys.stdin)["node_id"] != sys.argv[1])' \
+                    "$node" <<<"$identity"; then
+            healthy=1
+            break
+        fi
+    fi
+    last_reply=$reply
+    if (( deadline - SECONDS > 1 )); then
+        sleep 1
+    fi
+done
+if [[ $healthy != 1 ]]; then
+    echo "The new operator could not confirm gadget $expected_node as registered" \
+         "within ${health_deadline_s}s; last reply: ${last_reply:-none}" >&2
+    abort_upgrade 1 health-check
+fi
+
+touch "$work/previous/.amused-upgrade-backup"
+trap - ERR INT TERM
+if [[ -n $grant_stage ]]; then
+    rm -- "$grant_stage/new"
+    rmdir -- "$grant_stage"
+fi
+# Keep exactly one rollback release: the environment that just worked.
+if [[ -e $previous_dir ]]; then
+    rm -rf -- "$previous_dir"
+fi
+if ! mv -T -- "$work/previous" "$previous_dir"; then
+    echo "Package installed and gadget $expected_node registered." \
+         "Could not move the backup to $previous_dir. It remains at $work/previous." >&2
+    exit 1
+fi
+rm -rf -- "$work"
+echo "Package installed. Gadget $node registered; previous environment" \
+     "retained at $previous_dir."

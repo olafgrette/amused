@@ -13,15 +13,17 @@ import stat
 import sys
 import tempfile
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
+from importlib.metadata import version
 from pathlib import Path
 
-from musegadget import config, identity, muse_api, pair as sdk_pair, tls
+from musegadget import config, error_report, identity, muse_api, pair as sdk_pair, tls
 from musegadget.executor import COMMAND_SPECS
 from musegadget.link_client import Outcome
 from musegadget.service import Service, TOKEN_REFRESH_AGE_S, TOKEN_RETRY_S
 
 from .broker import serve_local
+from .operator_api import OperatorAPI, operator_uid
 from .runner import RunnerClient
 
 
@@ -301,6 +303,7 @@ class Host:
         self.service = None
         self.state = "starting"
         self.node_id = None
+        self.identity = None
         self.problem = None
 
     def status(self):
@@ -324,6 +327,7 @@ class Host:
             if problem := config.pairing_problem(saved):
                 raise StateError(problem)
         ident = _saved_identity(directory, saved) or identity.load_or_create(directory)
+        self.identity = ident
         self.node_id = ident.node_id
         if saved is None:
             self.state = "unpaired"
@@ -341,6 +345,7 @@ class Host:
         while not self.stopped.is_set():
             self.problem = None
             self.node_id = None
+            self.identity = None
             try:
                 with exclusive(self.directory, os.O_DIRECTORY) as acquired:
                     if acquired:
@@ -356,7 +361,7 @@ class Host:
                 pass
 
 
-async def serve(directory, socket_path):
+async def serve(directory, socket_path, *, report_crashes=False):
     host = Host(directory)
     # Protect this state even if another invocation specifies a different socket.
     with exclusive(directory / "service.lock", os.O_CREAT | os.O_RDWR) as acquired:
@@ -367,8 +372,17 @@ async def serve(directory, socket_path):
         for signum in signals:
             loop.add_signal_handler(signum, host.stop)
         try:
-            async with serve_local(socket_path, host.status):
-                await host.run()
+            try:
+                operator = operator_uid() if directory == DEFAULT_STATE else operator_uid(None)
+            except (ValueError, OSError) as exc:
+                LOG.error("operator access disabled: %s", exc)
+                operator = None
+            api = OperatorAPI(host) if operator is not None else None
+            async with serve_local(socket_path, host.status, api=api, operator_uid=operator,
+                                   on_provider=api.inspect_provider if api else None):
+                report = error_report.watch_run(version("amused"), directory) if report_crashes else nullcontext()
+                with report:
+                    await host.run()
         finally:
             for signum in signals:
                 loop.remove_signal_handler(signum)
