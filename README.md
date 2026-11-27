@@ -49,3 +49,9 @@ sudo -u amused /opt/amused/bin/amused status
 ```
 
 After registration, verify that the node ID matches. From a phone chat, ask Muse to run `id -u` on this gadget. Its stdout must match `id -u "$login_account"` and its exit code must be zero.
+
+## Failure recovery
+
+If Muse rejects the SDK token during pairing, run `amused pair` with a replacement. The command preserves an existing pairing. If `amused status` reports a credential write error after rotation, restore write access or free disk space while the daemon is running. It holds the new credentials in memory and retries the save under the pairing lock. A forced kill or power loss during that interval can require pairing again.
+
+The runner admits up to four commands. A `busy` response means the command did not start. An admitted command continues under its own deadline if the broker restarts. A caller that loses the reply gets `outcome_unknown` when the upstream session is still available. Check the effect before repeating a command with side effects.

@@ -11,6 +11,7 @@ import socket
 import stat
 import struct
 
+from .listener import accept_retry_delay
 from .wire import WireError, recv_frame, recv_frame_async, send_frame, send_frame_async
 
 
@@ -155,8 +156,8 @@ class Peer:
 
 async def _handle(sock, status, provider_uids, on_provider):
     with sock:
-        creds = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
-        _, uid, _ = struct.unpack("3i", creds)
+        creds = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("iII"))
+        _, uid, _ = struct.unpack("iII", creds)
         peer = Peer(sock, status, uid in provider_uids and on_provider is not None)
         service = None
         try:
@@ -232,7 +233,11 @@ async def serve_local(path, status_callback, *, provider_uids=(), on_provider=No
 
         async def accept():
             while True:
-                sock, _ = await asyncio.get_running_loop().sock_accept(listener)
+                try:
+                    sock, _ = await asyncio.get_running_loop().sock_accept(listener)
+                except OSError as exc:
+                    await asyncio.sleep(accept_retry_delay(exc))
+                    continue
                 if len(clients) >= MAX_CONNECTIONS:
                     sock.close()
                     continue
@@ -240,13 +245,14 @@ async def serve_local(path, status_callback, *, provider_uids=(), on_provider=No
                 clients.add(task)
                 task.add_done_callback(finished)
 
-        pump = asyncio.create_task(accept())
         try:
-            yield
+            async with asyncio.TaskGroup() as group:
+                pump = group.create_task(accept())
+                try:
+                    yield
+                finally:
+                    pump.cancel()
         finally:
-            pump.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await pump
             for task in clients:
                 task.cancel()
             await asyncio.gather(*clients, return_exceptions=True)

@@ -7,13 +7,15 @@ import pwd
 import signal
 import socket
 import tempfile
+import threading
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from musegadget import config
+from musegadget import config, executor as sdk_executor
 from musegadget.executor import MAX_OUTPUT_BYTES, SAFE_PATH
 from musegadget.identity import Identity
 from musegadget.link_client import LinkSession, MAX_CONTROL_MESSAGE_BYTES, Outcome
@@ -150,6 +152,30 @@ class RunnerTests(unittest.TestCase):
         envelope = {"method": "link.result", "id": "sample", "ok": True, "payload": result}
         self.assertLess(len(json.dumps(envelope).encode()) + 4, MAX_CONTROL_MESSAGE_BYTES)
 
+    def test_short_deadline_returns_timeout_after_slow_sdk_pipe_drain(self):
+        wait = sdk_executor._wait_for_shell
+
+        def slow_drain(proc, timeout_s, stdin=None):
+            result = wait(proc, timeout_s, stdin)
+            if timeout_s == sdk_executor.KILL_GRACE_S:
+                time.sleep(sdk_executor.DRAIN_S)
+            return result
+
+        with patch.object(sdk_executor, "_wait_for_shell", slow_drain):
+            with socket.socket(socket.AF_UNIX) as listener, ThreadPoolExecutor(1) as workers:
+                listener.bind(str(self.path))
+                listener.listen()
+                listener.settimeout(2)
+                executor = sdk_executor.Executor(sdk_executor.Account.current())
+                slots = threading.BoundedSemaphore(1)
+                slots.acquire()
+                call = workers.submit(runner.invoke_shell, {"command": "sleep 2"}, 800)
+                conn, _ = listener.accept()
+                runner._handle(conn, executor, slots)
+                result = call.result(1)
+        self.assertTrue(result["ok"], result)
+        self.assertTrue(result["payload"]["timed_out"])
+
     def test_socket_mode_does_not_grant_another_uid_shell_access(self):
         self.enterContext(running_socket(self.path, os.getuid() + 1))
         result = runner.invoke_shell({"command": ": > ran", "cwd": str(self.tmp)}, 5000)
@@ -172,27 +198,82 @@ class RunnerTests(unittest.TestCase):
                 self.assertFalse(result["ok"])
         self.assertFalse((self.tmp / "ran").exists())
 
-    def test_queued_command_expires_before_start(self):
+    def test_saturated_runner_refuses_before_execution_and_recovers(self):
         self.start()
-        self.call(command=":")
-        # Each connection occupies a worker waiting for its first frame.
-        held = [self.connect() for _ in range(runner.MAX_ACTIVE)]
-        with self.connect() as queued:
-            send_frame(queued, {
-                "method": "system.run", "params": {"command": ": > ran", "cwd": str(self.tmp)},
-                "deadline_ns": time.monotonic_ns() + 100_000_000,
-            })
-            queued.settimeout(0.2)
-            with self.assertRaises(TimeoutError):
-                queued.recv(1)
-            for sock in held:
-                sock.close()
-            queued.settimeout(5)
-            result, fd = recv_frame(queued)
+        os.mkfifo(self.tmp / "release")
+        with os.fdopen(os.open(self.tmp / "release", os.O_RDWR), "wb", buffering=0) as gate:
+            for i in range(runner.MAX_ACTIVE):
+                with self.connect() as sock:
+                    send_frame(sock, {"method": "shell.reserve"})
+                    self.assertEqual(recv_frame(sock), ({"ready": True}, None))
+                    send_frame(sock, {"method": "system.run", "params": {
+                        "command": f": > started{i}; read -r -n 1 < release; : > done{i}",
+                        "cwd": str(self.tmp)}, "deadline_ns": time.monotonic_ns() + 10_000_000_000})
+            until = time.monotonic() + 2
+            while len(list(self.tmp.glob("started*"))) < runner.MAX_ACTIVE:
+                self.assertLess(time.monotonic(), until)
+                time.sleep(0.01)
+            busy = runner.invoke_shell({"command": ": > ran", "cwd": str(self.tmp)}, 1000)
+            self.assertEqual(busy, {"ok": False, "error": "busy: shell runner is full"})
+            gate.write(b"x" * runner.MAX_ACTIVE)
+            until = time.monotonic() + 2
+            while len(list(self.tmp.glob("done*"))) < runner.MAX_ACTIVE:
+                self.assertLess(time.monotonic(), until)
+                time.sleep(0.01)
+        until = time.monotonic() + 2
+        while True:
+            recovered = runner.invoke_shell({"command": ":"}, 1000)
+            if recovered["ok"]:
+                break
+            self.assertIn("busy", recovered["error"])
+            self.assertLess(time.monotonic(), until)
+            time.sleep(0.01)
+        self.assertEqual(recovered["payload"]["exit_code"], 0)
+        self.assertFalse((self.tmp / "ran").exists())
+
+    def test_expired_request_never_executes(self):
+        self.start()
+        with self.connect() as sock:
+            send_frame(sock, {"method": "system.run", "params": {"command": ": > ran", "cwd": str(self.tmp)},
+                              "deadline_ns": time.monotonic_ns() - 1})
+            result, fd = recv_frame(sock)
         self.assertIsNone(fd)
-        self.assertFalse(result["ok"])
         self.assertIn("deadline", result["error"])
         self.assertFalse((self.tmp / "ran").exists())
+
+    def test_stop_interrupts_sdk_callback_without_replaying_the_command(self):
+        svc = ShellService(Identity("02:00:00:00:00:01"), None)
+        registered = threading.Event()
+        registered.set()
+        svc.shell.session = SimpleNamespace(registered=registered)
+        with socket.socket(socket.AF_UNIX) as listener, ThreadPoolExecutor(1) as workers:
+            listener.bind(str(self.path))
+            listener.listen()
+            listener.settimeout(2)
+            call = workers.submit(svc.run_command, "system.run", {"command": ":"}, 5000)
+            with listener.accept()[0] as conn:
+                self.assertEqual(recv_frame(conn)[0], {"method": "shell.reserve"})
+                send_frame(conn, {"ready": True})
+                self.assertEqual(recv_frame(conn)[0]["method"], "system.run")
+                svc.stop()
+                self.assertIn("outcome_unknown", call.result(timeout=0.5)["error"])
+                self.assertEqual(conn.recv(1), b"")
+            self.assertFalse(svc.run_command("system.run", {})["ok"])
+
+    def test_legacy_runner_downgrade_submits_exactly_once(self):
+        with socket.socket(socket.AF_UNIX) as listener, ThreadPoolExecutor(1) as workers:
+            listener.bind(str(self.path))
+            listener.listen()
+            listener.settimeout(2)
+            call = workers.submit(runner.invoke_shell, {"command": ":"}, 5000)
+            with listener.accept()[0] as conn:
+                self.assertEqual(recv_frame(conn)[0], {"method": "shell.reserve"})
+                send_frame(conn, runner.error("unsupported shell runner method"))
+            with listener.accept()[0] as conn:
+                self.assertEqual(recv_frame(conn)[0]["method"], "system.run")
+                payload = {"stdout": "", "stderr": "", "exit_code": 0, "timed_out": False, "truncated": False}
+                send_frame(conn, {"ok": True, "payload": payload})
+            self.assertEqual(call.result(1), {"ok": True, "payload": payload})
 
     def test_unexpected_descriptor_is_closed(self):
         self.start()
@@ -211,7 +292,9 @@ class RunnerTests(unittest.TestCase):
         self.addCleanup(os.close, read_fd)
         replies = (
             ({"jsonrpc": "2.0", "id": "x", "result": {"fd": "write", "transfer": "x"}}, write_fd),
-            ({"ok": True, "payload": {"stdout": "x" * MAX_CONTROL_MESSAGE_BYTES}}, None),
+            ({"ok": True, "payload": {}}, None),
+            ({"ok": True, "payload": {"stdout": "x" * MAX_CONTROL_MESSAGE_BYTES, "stderr": "",
+                                      "exit_code": 0, "timed_out": False, "truncated": False}}, None),
         )
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener, ThreadPoolExecutor(1) as pool:
             listener.bind(str(self.path))
@@ -221,6 +304,8 @@ class RunnerTests(unittest.TestCase):
                 future = pool.submit(runner.invoke_shell, {"command": ":"}, 5000)
                 with listener.accept()[0] as conn:
                     conn.settimeout(5)
+                    self.assertEqual(recv_frame(conn)[0], {"method": "shell.reserve"})
+                    send_frame(conn, {"ready": True})
                     recv_frame(conn)
                     send_frame(conn, reply, fd=fd)
                 result = future.result(5)

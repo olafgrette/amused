@@ -1,8 +1,11 @@
 import asyncio
 import contextlib
+import errno
 import io
 import json
+import multiprocessing
 import os
+import socket
 import subprocess
 import sys
 import tempfile
@@ -19,6 +22,7 @@ from musegadget.pair import PairOutcome, PairResult
 
 from amused import cli, host
 from amused.broker import read_status, serve_local
+from amused.wire import recv_frame, send_frame
 
 
 TEST_TOKEN = "mgst_" + "A" * 43
@@ -33,6 +37,25 @@ def save_pairing():
         "node_id": ident.node_id,
     })
     return ident
+
+
+def serve_fixture_with_shell_invoke():
+    """Run the real CLI and SDK executor with a local stand-in for the Muse VM."""
+    async def run_link(session, stop):
+        session.registered.set()
+        call = asyncio.create_task(session._invoke({"id": "fixture", "command": "system.run",
+                                                    "params": {"command": ":"}, "timeout_ms": 15000}))
+        try:
+            await stop.wait()
+        finally:
+            call.cancel()
+            await asyncio.gather(call, return_exceptions=True)
+        return Outcome.STOPPED
+
+    vm = {"vm_id": "test", "vm_auth_token": "fixture", "vm_name": "test", "is_default": True}
+    with patch.object(tls, "client_context"), patch.object(LinkSession, "run", run_link):
+        with patch.object(muse_api, "fetch_vms_with_status", return_value=([vm], 200)):
+            raise SystemExit(cli.main(["serve"]))
 
 
 class WithState:
@@ -52,6 +75,27 @@ class WithState:
 
 
 class PairTests(WithState, unittest.TestCase):
+    def test_rejected_token_can_be_replaced_without_overwriting_pairing(self):
+        rejected = PairResult(PairOutcome.INVALID_SDK_TOKEN)
+        with patch.object(host.sdk_pair, "pair", return_value=rejected):
+            with self.assertRaisesRegex(host.StateError, "SDK token rejected"):
+                host.pair(self.state)
+        self.assertFalse((self.state / config.SDK_TOKEN_FILE).exists())
+        replacement = "mgst_" + "B" * 42 + "A"
+
+        def accept(**_):
+            self.assertEqual(config.sdk_token(), replacement)
+            save_pairing()
+            return PairResult(PairOutcome.PAIRED)
+
+        with patch.dict(os.environ, AMUSED_SDK_TOKEN=replacement), patch.object(host.sdk_pair, "pair", accept):
+            host.pair(self.state)
+        saved = (self.state / config.PAIRING_FILE).read_bytes()
+        with self.assertRaisesRegex(host.StateError, "already exists"):
+            host.pair(self.state)
+        self.assertEqual(config.sdk_token(), replacement)
+        self.assertEqual((self.state / config.PAIRING_FILE).read_bytes(), saved)
+
     def test_private_token_and_one_writer_through_commit(self):
         def fake_ble(*, on_open, force):
             self.assertFalse(force)
@@ -136,6 +180,84 @@ class PairTests(WithState, unittest.TestCase):
 
 
 class ServiceTests(WithState, unittest.IsolatedAsyncioTestCase):
+    async def test_rotation_retries_same_credentials_under_lock_even_during_stop(self):
+        save_pairing()
+        saved = config.load_json(config.PAIRING_FILE)
+        config.save_json(config.PAIRING_FILE, {**saved, "access_token_saved_at": 0})
+        new_tokens = {"access_token": "new-access", "refresh_token": "new-refresh"}
+        refresh = self.enterContext(patch.object(muse_api, "refresh_device_token", return_value=(new_tokens, 200)))
+        fetch = self.enterContext(patch.object(muse_api, "fetch_vms_with_status"))
+        self.enterContext(patch.object(tls, "client_context"))
+        self.enterContext(patch.object(host, "STATE_RETRY_SECONDS", 0.02))
+        disk_full = True
+        failed = asyncio.Event()
+        save_json = config.save_json
+
+        def save(name, data):
+            if disk_full:
+                failed.set()
+                raise OSError(errno.ENOSPC, "No space left on device")
+            save_json(name, data)
+
+        h = host.Host(self.state)
+        with patch.object(config, "save_json", save):
+            async with serve_local(self.socket, h.status):
+                task = asyncio.create_task(h.run())
+                try:
+                    await asyncio.wait_for(failed.wait(), 2)
+                    snapshot = await asyncio.to_thread(read_status, self.socket)
+                    self.assertEqual(snapshot["state"], "error")
+                    self.assertIn("No space", snapshot["detail"])
+                    self.assertNotIn("new-refresh", str(snapshot))
+                    self.assertEqual(config.load_json(config.PAIRING_FILE)["refresh_token"], "fake-refresh")
+                    with host.exclusive(self.state, os.O_DIRECTORY) as acquired:
+                        self.assertFalse(acquired)
+                    h.stop()
+                    await asyncio.sleep(0.05)
+                    self.assertFalse(task.done())
+                finally:
+                    disk_full = False
+                    h.stop()
+                    await asyncio.wait_for(task, 2)
+        refresh.assert_called_once()
+        fetch.assert_not_called()
+        self.assertEqual(config.load_json(config.PAIRING_FILE)["refresh_token"], "new-refresh")
+
+    async def test_state_read_error_keeps_status_available_and_recovers(self):
+        ident = identity.load_or_create()
+        h = host.Host(self.state)
+        self.enterContext(patch.object(host, "STATE_RETRY_SECONDS", 0.01))
+        original = config.load_json
+        unreadable = True
+
+        def read(name, directory=None):
+            if unreadable and name == config.IDENTITY_FILE:
+                raise PermissionError(errno.EACCES, "Permission denied")
+            return original(name, directory)
+
+        with patch.object(config, "load_json", read):
+            async with serve_local(self.socket, h.status):
+                task = asyncio.create_task(h.run())
+                try:
+                    snapshot = await asyncio.to_thread(read_status, self.socket)
+                    self.assertEqual(snapshot["state"], "error")
+                    self.assertIn("Permission denied", snapshot["detail"])
+                    unreadable = False
+                    async with asyncio.timeout(2):
+                        while h.status()["state"] != "unpaired":
+                            await asyncio.sleep(0.01)
+                    self.assertEqual(h.status()["node_id"], ident.node_id)
+                finally:
+                    h.stop()
+                    await task
+
+    async def test_explicit_refresh_revocation_removes_pairing(self):
+        svc = host.ShellService(save_pairing(), None)
+        with patch.object(muse_api, "refresh_device_token", return_value=(None, 401)):
+            result = await svc._maybe_refresh(config.load_json(config.PAIRING_FILE), force=True)
+        self.assertIsNone(result)
+        self.assertFalse((self.state / config.PAIRING_FILE).exists())
+
     async def test_real_sdk_loop_and_broker_observe_commissioning_and_revocation(self):
         register = asyncio.Event()
         revoke = asyncio.Event()
@@ -167,7 +289,7 @@ class ServiceTests(WithState, unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.object(LinkSession, "run", fake_link))
         self.enterContext(patch.object(tls, "client_context"))
         self.enterContext(patch.object(muse_api, "fetch_vms_with_status", return_value=([vm], 200)))
-        runner = self.enterContext(patch.object(host, "invoke_shell", return_value={"ok": True}))
+        runner = self.enterContext(patch.object(host.RunnerClient, "invoke", return_value={"ok": True}))
         async with serve_local(self.socket, h.status):
             task = asyncio.create_task(h.run())
             try:
@@ -241,6 +363,35 @@ class ServiceTests(WithState, unittest.IsolatedAsyncioTestCase):
 
 @unittest.skipIf(os.geteuid() == 0, "requires a non-root service UID")
 class CliTests(WithState, unittest.TestCase):
+    def test_sigterm_with_an_active_sdk_shell_call_exits_before_the_reply(self):
+        save_pairing()
+        runner_path = self.tmp / "runner.sock"
+        with patch.dict(os.environ, AMUSED_RUNNER_SOCKET=str(runner_path)), socket.socket(socket.AF_UNIX) as runner:
+            runner.bind(str(runner_path))
+            runner.listen()
+            runner.settimeout(4)
+            daemon = multiprocessing.get_context("spawn").Process(target=serve_fixture_with_shell_invoke)
+            daemon.start()
+            try:
+                with runner.accept()[0] as conn:
+                    conn.settimeout(2)
+                    self.assertEqual(recv_frame(conn)[0], {"method": "shell.reserve"})
+                    send_frame(conn, {"ready": True})
+                    self.assertEqual(recv_frame(conn)[0]["method"], "system.run")
+                    self.assertTrue(read_status(self.socket)["registered"])
+                    daemon.terminate()
+                    daemon.join(2)
+                    self.assertEqual(daemon.exitcode, 0)
+                    self.assertEqual(conn.recv(1), b"")
+                self.assertFalse(self.socket.exists())
+                with host.exclusive(self.state / "service.lock", os.O_RDWR) as acquired:
+                    self.assertTrue(acquired)
+            finally:
+                if daemon.is_alive():
+                    daemon.kill()
+                    daemon.join()
+                daemon.close()
+
     def test_unpaired_status_and_sigterm_release_service_lock_and_socket(self):
         self.enterContext(contextlib.redirect_stdout(io.StringIO()))
         identities = []

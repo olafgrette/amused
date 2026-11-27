@@ -1,5 +1,6 @@
 import array
 import asyncio
+import errno
 import json
 import os
 from pathlib import Path
@@ -77,6 +78,24 @@ class FrameTests(unittest.TestCase):
 
 
 class AsyncTests(unittest.IsolatedAsyncioTestCase):
+    async def test_accept_recovers_after_transient_failure(self):
+        loop = asyncio.get_running_loop()
+        accept = loop.sock_accept
+        attempts = 0
+
+        async def interrupted(sock):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise ConnectionAbortedError(errno.ECONNABORTED, "connection aborted")
+            return await accept(sock)
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(loop, "sock_accept", interrupted):
+            path = Path(tmp) / "control.sock"
+            async with serve_local(path, lambda: {"state": "registered"}):
+                result = await asyncio.wait_for(asyncio.to_thread(read_status, path), 2)
+                self.assertEqual(result["state"], "registered")
+
     async def test_version_negotiation_and_provider_admission(self):
         tx, rx = socket.socketpair()
         with tx, rx:

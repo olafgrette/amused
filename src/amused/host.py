@@ -3,6 +3,7 @@
 import asyncio
 import fcntl
 import getpass
+import logging
 import multiprocessing
 import os
 import pwd
@@ -11,20 +12,24 @@ import signal
 import stat
 import sys
 import tempfile
+import time
 from contextlib import contextmanager
 from pathlib import Path
 
-from musegadget import config, identity, pair as sdk_pair, tls
+from musegadget import config, identity, muse_api, pair as sdk_pair, tls
 from musegadget.executor import COMMAND_SPECS
 from musegadget.link_client import Outcome
-from musegadget.service import Service
+from musegadget.service import Service, TOKEN_REFRESH_AGE_S, TOKEN_RETRY_S
 
 from .broker import serve_local
-from .runner import invoke_shell
+from .runner import RunnerClient
 
 
 DEFAULT_STATE = Path("/var/lib/amused")
 POLL_SECONDS = 1
+STATE_RETRY_SECONDS = 5
+REJECTED_SDK_TOKEN = 65
+LOG = logging.getLogger(__name__)
 
 
 class StateError(ValueError):
@@ -111,10 +116,10 @@ def _read_token(directory):
 
 
 def _token_for_pairing(directory):
-    if _private_file(directory / config.SDK_TOKEN_FILE):
+    token = os.environ.get("AMUSED_SDK_TOKEN")
+    if _private_file(directory / config.SDK_TOKEN_FILE) and token is None:
         _read_token(directory)
         return
-    token = os.environ.get("AMUSED_SDK_TOKEN")
     if token is None:
         if not sys.stdin.isatty():
             raise StateError("set AMUSED_SDK_TOKEN or run pairing in a terminal")
@@ -142,7 +147,7 @@ def _bluetooth_setup():
     except (ImportError, OSError, RuntimeError, tls.TrustStoreError) as exc:
         raise SystemExit(f"Bluetooth setup failed: {exc}") from None
     if result.outcome is sdk_pair.PairOutcome.INVALID_SDK_TOKEN:
-        raise SystemExit(result.sdk_token_problem or "invalid SDK token")
+        raise SystemExit(REJECTED_SDK_TOKEN)
 
 
 def pair(directory):
@@ -165,6 +170,7 @@ def pair(directory):
         previous = {sig: signal.signal(sig, stop_worker) for sig in (signal.SIGTERM, signal.SIGINT)}
         try:
             worker.join()
+            exitcode = worker.exitcode
         finally:
             if worker.is_alive():
                 worker.terminate()
@@ -175,6 +181,9 @@ def pair(directory):
         # The SDK writes the record before sending the last Bluetooth ACK.
         # An interruption between those events can still leave a valid pairing.
         if not _private_file(directory / config.PAIRING_FILE):
+            if exitcode == REJECTED_SDK_TOKEN:
+                (directory / config.SDK_TOKEN_FILE).unlink()
+                raise StateError("SDK token rejected; run pairing with a replacement token")
             raise StateError("Bluetooth setup ended without a committed pairing")
         saved = config.load_json(config.PAIRING_FILE, directory)
         if problem := config.pairing_problem(saved):
@@ -186,7 +195,9 @@ def pair(directory):
 class ShellCommands:
     """Limited executor supplied to Service. SDK callbacks run in worker threads."""
 
-    session = None
+    def __init__(self):
+        self.session = None
+        self.runner = RunnerClient()
 
     def specs(self, **metadata):
         return {"system.run": COMMAND_SPECS["system.run"]}
@@ -197,7 +208,7 @@ class ShellCommands:
         session = self.session
         if session is None or not session.registered.is_set():
             return {"ok": False, "error": "gadget is not registered"}
-        return invoke_shell(params, timeout_ms)
+        return self.runner.invoke(params, timeout_ms)
 
 
 class ShellService(Service):
@@ -206,10 +217,49 @@ class ShellService(Service):
         super().__init__(identity=ident, executor=self.shell, sdk_token=token,
                          model_id="amused", model_name="AMuseD", guide=None)
         self.backing_off = False
+        self.persistence_error = None
 
     def stop(self):
         self.shell.session = None
+        self.shell.runner.stop()
         super().stop()
+
+    async def _maybe_refresh(self, pairing, force=False):
+        # The pinned SDK has no hook between receiving new tokens and saving
+        # them. Keep its refresh policy, but retain that response across I/O errors.
+        if not force and (pairing.get("access_token_saved_at", 0) > time.time() - TOKEN_REFRESH_AGE_S
+                          or time.monotonic() - self._last_refresh_attempt < TOKEN_RETRY_S):
+            return pairing
+        self._last_refresh_attempt = time.monotonic()
+        tokens, status = await asyncio.to_thread(
+            muse_api.refresh_device_token, pairing["refresh_token"], self.identity.node_id,
+            muse_api.api_root(pairing.get("api_url_v2", "")), self.sdk_token,
+        )
+        if not tokens:
+            if status == 401:
+                config.delete_json(config.PAIRING_FILE)
+                return None
+            return None if force else pairing
+
+        rotated = {**pairing, "access_token": tokens["access_token"],
+                   "refresh_token": tokens["refresh_token"], "access_token_saved_at": int(time.time())}
+        while True:
+            try:
+                config.save_json(config.PAIRING_FILE, rotated)
+            except OSError as exc:
+                problem = f"cannot save rotated credentials: {exc.strerror or type(exc).__name__}"
+                if problem != self.persistence_error:
+                    LOG.error("%s; retaining credentials and retrying", problem)
+                self.persistence_error = problem
+            else:
+                self.persistence_error = None
+                return None if self._stop.is_set() else rotated
+            # Keep the sole writer lock and the only copy of the new tokens,
+            # including during graceful shutdown. A stop wakes the first retry.
+            if self._stop.is_set():
+                await asyncio.sleep(STATE_RETRY_SECONDS)
+            else:
+                await super()._sleep(STATE_RETRY_SECONDS)
 
     async def serve(self, session, vm, stop):
         if stop.is_set():
@@ -233,6 +283,8 @@ class ShellService(Service):
             self.backing_off = False
 
     def connection_state(self):
+        if self.persistence_error:
+            return "error"
         session = self.shell.session
         if session is not None:
             if session.registered.is_set():
@@ -254,8 +306,9 @@ class Host:
     def status(self):
         state = self.service.connection_state() if self.service else self.state
         result = {"state": state, "node_id": self.node_id, "registered": state == "registered"}
-        if self.problem:
-            result["detail"] = self.problem
+        problem = self.service.persistence_error if self.service else self.problem
+        if problem:
+            result["detail"] = problem
         return result
 
     def stop(self):
@@ -280,6 +333,7 @@ class Host:
         try:
             await self.service.run()
         finally:
+            self.service.stop()
             self.service = None
         self.state = "disconnected" if (directory / config.PAIRING_FILE).exists() else "unpaired"
 
@@ -287,17 +341,17 @@ class Host:
         while not self.stopped.is_set():
             self.problem = None
             self.node_id = None
-            with exclusive(self.directory, os.O_DIRECTORY) as acquired:
-                if acquired:
-                    try:
-                        await self._run_saved()
-                    except (StateError, tls.TrustStoreError) as exc:
-                        self.state = "error"
-                        self.problem = str(exc)
-                else:
-                    self.state = "pairing"
             try:
-                await asyncio.wait_for(self.stopped.wait(), 30 if self.problem else POLL_SECONDS)
+                with exclusive(self.directory, os.O_DIRECTORY) as acquired:
+                    if acquired:
+                        await self._run_saved()
+                    else:
+                        self.state = "pairing"
+            except (OSError, StateError, tls.TrustStoreError) as exc:
+                self.state = "error"
+                self.problem = str(exc)
+            try:
+                await asyncio.wait_for(self.stopped.wait(), STATE_RETRY_SECONDS if self.problem else POLL_SECONDS)
             except TimeoutError:
                 pass
 
