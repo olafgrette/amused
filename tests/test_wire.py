@@ -1,0 +1,168 @@
+import array
+import asyncio
+import json
+import os
+from pathlib import Path
+import socket
+import struct
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from amused.broker import Peer, read_status, serve_local
+from amused.wire import WireError, recv_frame, recv_frame_async, send_frame
+
+
+def handoff(rid):
+    return {"jsonrpc": "2.0", "id": rid, "result": {"transfer": rid, "fd": "read"}}
+
+
+def fd_count():
+    return len(os.listdir("/proc/self/fd"))
+
+
+class FrameTests(unittest.TestCase):
+    def test_reverse_order_and_cloexec(self):
+        start = fd_count()
+        tx, rx = socket.socketpair()
+        with tx, rx:
+            for rid in ("p8", "p7"):
+                rfd, wfd = os.pipe()
+                with os.fdopen(wfd, "wb") as stream:
+                    stream.write(rid.encode())
+                send_frame(tx, handoff(rid), rfd)
+            for rid in ("p8", "p7"):
+                message, fd = recv_frame(rx, pending_opens={"p7": "read", "p8": "read"})
+                with os.fdopen(fd, "rb") as stream:
+                    self.assertEqual(message, handoff(rid))
+                    self.assertFalse(os.get_inheritable(fd))
+                    self.assertEqual(stream.read(), rid.encode())
+        self.assertEqual(fd_count(), start)
+
+    def test_bad_handoff_owns_no_fds(self):
+        body = json.dumps(handoff("p7")).encode()
+        frame = struct.pack(">I", len(body)) + body
+        for fault in ("missing", "extra", "truncated", "misplaced", "partial", "wrong_end",
+                      "unsolicited", "wrong_request_direction"):
+            with self.subTest(fault=fault):
+                start = fd_count()
+                tx, rx = socket.socketpair()
+                rfd, wfd = os.pipe()
+                with tx, rx, os.fdopen(rfd, "rb"), os.fdopen(wfd, "wb"):
+                    if fault == "missing":
+                        tx.sendall(frame)
+                    else:
+                        count = {"extra": 2, "truncated": 8}.get(fault, 1)
+                        fd = wfd if fault == "wrong_end" else rfd
+                        rights = [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [fd] * count))]
+                        offset = 1 if fault == "misplaced" else 0
+                        tx.sendall(frame[:offset])
+                        tx.sendmsg([frame[offset:offset+1]], rights)
+                        if fault != "partial":
+                            tx.sendall(frame[offset+1:])
+                    tx.shutdown(socket.SHUT_WR)
+                    pending = {} if fault == "unsolicited" else {
+                        "p7": "write" if fault == "wrong_request_direction" else "read",
+                    }
+                    with self.assertRaises((WireError, EOFError)):
+                        recv_frame(rx, pending_opens=pending)
+                self.assertEqual(fd_count(), start)
+
+    def test_application_result_may_have_transfer_and_fd_fields(self):
+        tx, rx = socket.socketpair()
+        with tx, rx:
+            data = {"jsonrpc": "2.0", "id": "c9", "result": {"transfer": "t", "fd": 32}}
+            send_frame(tx, data)
+            self.assertEqual(recv_frame(rx), (data, None))
+
+
+class AsyncTests(unittest.IsolatedAsyncioTestCase):
+    async def test_version_negotiation_and_provider_admission(self):
+        tx, rx = socket.socketpair()
+        with tx, rx:
+            rx.setblocking(False)
+            peer = Peer(rx, dict, can_provide=False)
+            for rid, version, role, code in (
+                ("p1", 2, "client", -32002),
+                ("p2", 1, "provider", -32003),
+                ("p3", 1, "client", None),
+            ):
+                send_frame(tx, {"jsonrpc": "2.0", "id": rid, "method": "hello",
+                                "params": {"version": version, "role": role}})
+                await peer.read_one()
+                reply, _ = recv_frame(tx)
+                self.assertEqual(reply["id"], rid)
+                if code is None:
+                    self.assertEqual(reply["result"], {
+                        "version": 1, "role": "client", "grants": {"operations": ["status.get"]},
+                    })
+                else:
+                    self.assertEqual(reply["error"]["code"], code)
+                    self.assertIsNone(peer.role)
+
+    async def test_timeout_drains_late_reply_and_ignores_late_transfer_cancel(self):
+        tx, rx = socket.socketpair()
+        with tx, rx:
+            rx.setblocking(False)
+            peer = Peer(rx, lambda: {"state": "unpaired"}, can_provide=True)
+            send_frame(tx, {"jsonrpc": "2.0", "id": "p1", "method": "hello",
+                            "params": {"version": 1, "role": "provider"}})
+            await peer.read_one()
+            hello, _ = recv_frame(tx)
+            self.assertEqual(hello["result"]["role"], "provider")
+            with self.assertRaises(TimeoutError):
+                await peer.call("provider.invoke", {}, timeout=0.05)
+            expired, _ = recv_frame(tx)
+            send_frame(tx, {"jsonrpc": "2.0", "id": expired["id"], "result": {}})
+            await peer.read_one()
+            self.assertFalse(peer.pending)
+            send_frame(tx, {"jsonrpc": "2.0", "method": "transfer.cancel",
+                            "params": {"transfer": "p9"}})
+            await peer.read_one()
+            send_frame(tx, {"jsonrpc": "2.0", "id": "p2", "method": "status.get"})
+            await peer.read_one()
+            status, _ = recv_frame(tx)
+            self.assertEqual(status["result"], {"state": "unpaired"})
+            active = asyncio.create_task(peer.call("provider.describe", {}))
+            fresh, _ = await asyncio.to_thread(recv_frame, tx)
+            send_frame(tx, {"jsonrpc": "2.0", "id": fresh["id"], "result": {"commands": {}}})
+            await peer.read_one()
+            self.assertEqual(await active, {"commands": {}})
+
+    async def test_partial_frame_times_out_after_idle(self):
+        tx, rx = socket.socketpair()
+        with tx, rx, patch("amused.wire.FRAME_TIMEOUT", 0.02):
+            rx.setblocking(False)
+            waiting = asyncio.create_task(recv_frame_async(rx))
+            await asyncio.sleep(0.04)
+            self.assertFalse(waiting.done())
+            tx.sendall(b"\x00")
+            with self.assertRaises(TimeoutError):
+                await asyncio.wait_for(waiting, 1)
+
+    async def test_cancel_after_receiving_header_fd(self):
+        start = fd_count()
+        tx, rx = socket.socketpair()
+        with tx, rx:
+            rx.setblocking(False)
+            rfd, wfd = os.pipe()
+            with os.fdopen(rfd, "rb"), os.fdopen(wfd, "wb"):
+                tx.sendmsg([bytes([0])], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [rfd]))])
+                task = asyncio.create_task(recv_frame_async(rx))
+                await asyncio.sleep(0)
+                self.assertFalse(task.done())
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+        self.assertEqual(fd_count(), start)
+
+    async def test_local_status_and_exclusive_listener(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "control.sock"
+            async with serve_local(path, lambda: {"state": "unpaired"}):
+                self.assertEqual(await asyncio.to_thread(read_status, path), {"state": "unpaired"})
+                with self.assertRaises(BlockingIOError):
+                    async with serve_local(path, dict):
+                        self.fail("second listener admitted")
+                self.assertEqual(await asyncio.to_thread(read_status, path), {"state": "unpaired"})
+            self.assertFalse(path.exists())

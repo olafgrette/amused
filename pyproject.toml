@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "amused"
+version = "0.1.0"
+description = "Linux host daemon for Muse Gadget"
+requires-python = ">=3.11"
+dependencies = [
+    "musegadget @ git+https://github.com/facebookincubator/muse-gadget-sdk.git@a5f809f621c4cbdbd37336fe17e7cdb74cebf3fe#subdirectory=linux",
+]
+
+[project.scripts]
+amused = "amused.cli:main"
+amused-shell-runner = "amused.runner:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

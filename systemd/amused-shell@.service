@@ -1,0 +1,12 @@
+[Unit]
+Description=AMuseD shell runner for %I
+Requires=amused-shell@%i.socket
+After=amused-shell@%i.socket
+
+[Service]
+User=%I
+WorkingDirectory=~
+Environment=LANG=C.UTF-8
+Environment=PYTHONNOUSERSITE=1
+ExecStart=/opt/amused/bin/amused-shell-runner
+KillMode=control-group

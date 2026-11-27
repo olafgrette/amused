@@ -1,0 +1,14 @@
+[Unit]
+Description=AMuseD shell socket for %I
+
+[Socket]
+ListenStream=/run/amused-shell.sock
+Accept=no
+SocketUser=amused
+SocketGroup=amused
+SocketMode=0600
+Backlog=4
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

@@ -1,0 +1,22 @@
+[Unit]
+Description=AMuseD host broker
+After=network.target
+
+[Service]
+User=amused
+Group=amused
+ExecStart=/opt/amused/bin/amused serve
+StateDirectory=amused
+StateDirectoryMode=0700
+RuntimeDirectory=amused
+RuntimeDirectoryMode=0755
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
