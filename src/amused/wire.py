@@ -32,6 +32,18 @@ def _unique_object(pairs):
     return obj
 
 
+def decode_json_object(data):
+    """Decode a UTF-8 protocol object, rejecting duplicate keys and non-JSON constants."""
+    try:
+        message = json.loads(data.decode("utf-8"), parse_constant=_reject_constant,
+                             object_pairs_hook=_unique_object)
+    except (ValueError, RecursionError) as exc:
+        raise WireError("invalid JSON frame") from exc
+    if not isinstance(message, dict):
+        raise WireError("expected a JSON object")
+    return message
+
+
 def _encode(message):
     if not isinstance(message, dict):
         raise WireError("expected an object")
@@ -113,13 +125,7 @@ class _Reader:
                 self.body.extend(chunk)
         except EOFError as exc:
             raise WireError("truncated control frame") from exc
-        try:
-            message = json.loads(self.body.decode("utf-8"), parse_constant=_reject_constant,
-                                 object_pairs_hook=_unique_object)
-        except (ValueError, RecursionError) as exc:
-            raise WireError("invalid JSON frame") from exc
-        if not isinstance(message, dict):
-            raise WireError("expected a JSON object")
+        message = decode_json_object(self.body)
         rid = message.get("id")
         expected = None
         if (isinstance(rid, str) and self.pending_opens is not None

@@ -19,6 +19,31 @@ async def _inspect(args, client):
     print(json.dumps(result, allow_nan=False))
 
 
+def _pair_target(socket_path):
+    from .commissioning import handle_request
+    from .wire import MAX_FRAME, WireError, decode_json_object
+
+    if sys.stdout.isatty():
+        raise ValueError("pair-target needs a pipe for its private reply")
+    data = sys.stdin.buffer.read(MAX_FRAME + 1)
+    if len(data) > MAX_FRAME:
+        raise ValueError("commissioning request is too large")
+    request = decode_json_object(data)
+    reply = handle_request(host.prepare_state(), request)
+    if reply.get("state") == "committed":
+        # The durable commit remains valid while the daemon or Muse is offline.
+        try:
+            status = read_status(socket_path)
+            if not isinstance(status, dict) or type(status.get("registered")) is not bool:
+                raise WireError("invalid daemon registration status")
+        except (OSError, EOFError, WireError, RpcError):
+            reply["registered"] = None
+        else:
+            reply["registered"] = (status.get("node_id") == reply["node_id"]
+                                   and status.get("registered") is True)
+    print(json.dumps(reply, allow_nan=False), flush=True)
+
+
 def _sdk_parsers(commands):
     from . import chat, extras, transfers
 
@@ -71,17 +96,31 @@ def main(argv=None):
     serving.add_argument("--report-crashes", action="store_true",
                          help="Enable the Gadget SDK crash report on the next registration")
     commands.add_parser("status", help="Print daemon status as JSON")
-    commands.add_parser("pair", help="Pair this host once over Bluetooth as the service account")
+    pairing = commands.add_parser("pair", help="Pair a local or remote host over Bluetooth")
+    pairing.add_argument("--remote", metavar="SSH_HOST", help="Pair this SSH target from the laptop")
+    recovery = pairing.add_mutually_exclusive_group()
+    recovery.add_argument("--resume", metavar="ATTEMPT_ID",
+                          help="Recover a remote attempt using its existing pairing record")
+    recovery.add_argument("--release", metavar="ATTEMPT_ID",
+                          help="Release a pending reservation on the remote target")
+    commands.add_parser("pair-target", help="Handle one commissioning request over SSH")
     rpc_client.add_parsers(commands)
     _sdk_parsers(commands)
     args = parser.parse_args(argv)
     command = args.command
+    if command == "pair" and args.remote is None and (args.resume is not None or args.release is not None):
+        pairing.error("--resume and --release require --remote")
     socket_path = Path(os.environ.get("AMUSED_SOCKET") or "/run/amused/control.sock")
     try:
         if command in ("rpc", "sdk"):
             return asyncio.run(_operator_command(args, socket_path)) or 0
         elif command == "status":
             print(json.dumps(read_status(socket_path)))
+        elif command == "pair-target":
+            _pair_target(socket_path)
+        elif command == "pair" and args.remote is not None:
+            from . import remote_pair
+            return remote_pair.run(args.remote, resume=args.resume, release=args.release) or 0
         else:
             directory = host.prepare_state()
             if command == "pair":

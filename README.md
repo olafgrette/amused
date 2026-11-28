@@ -133,6 +133,32 @@ sudo -u amused /opt/amused/bin/amused status
 
 After registration, verify that the node ID matches. From a phone chat, ask Muse to run `id -u` on this gadget. Its stdout must match `id -u "$login_account"` and its exit code must be zero.
 
+## Pair a headless host from a laptop
+
+Install AMuseD on the unpaired target and start its units. Place the target's SDK token in `/var/lib/amused/sdk_token`, owned by the service account with mode `0600`. On the laptop, install the same AMuseD version with the Linux Bluetooth dependencies. The laptop can already have its own paired gadget.
+
+Use an SSH login with a verified target host key and permission to run `sudo -n -u amused -- /opt/amused/bin/amused pair-target` on the target. This helper can return the SDK token during commissioning. Grant access only to a commissioning administrator.
+
+```sh
+amused pair --remote USER@TARGET
+```
+
+Keep the attempt ID printed by the CLI. Select the displayed Bluetooth device in the Muse app near the laptop. The laptop keeps the target's temporary credentials under `${XDG_STATE_HOME:-~/.local/state}/amused/commissioning/ATTEMPT_ID` until it confirms the import. The target's daemon handles token rotation and registration. Registration may still be pending when the CLI confirms the commit.
+
+If the laptop reports an unsafe commissioning directory, use an absolute `XDG_STATE_HOME` on a private path with real directories and owner-controlled permissions. Use that same path for recovery.
+
+If the SSH connection drops, resume the same attempt from the laptop. The target can confirm a previous import even after its daemon has rotated the tokens.
+
+```sh
+amused pair --remote USER@TARGET --resume ATTEMPT_ID
+```
+
+If the laptop lost the issued record and the target still reports a pending attempt, the device may exist only in Muse. Remove that orphan in the app before commissioning again. Use `amused pair --remote USER@TARGET --release ATTEMPT_ID` to release the target's pending reservation. A status of `unknown` can precede a delayed reserve request. Keep the attempt ID and check the same target again before treating the reservation as released.
+
+If the target reports that another process owns its pairing state, resume with the same attempt ID after that process finishes. If Muse rejects the target's SDK token, replace it on the target, release the old attempt, and start a new one.
+
+Back up the target's private state directory as a unit. Its commissioning history belongs to the identity that issued its receipts. When restoring, use `identity.json`, `pairing.json` (if present) and `commissioning.json` from the same backup. A target with a different identity needs its own state directory.
+
 ## Failure recovery
 
 If Muse rejects the SDK token during pairing, run `amused pair` with a replacement. The command preserves an existing pairing. If `amused status` reports a credential write error after rotation, restore write access or free disk space while the daemon is running. It holds the new credentials in memory and retries the save under the pairing lock. A forced kill or power loss during that interval can require pairing again.

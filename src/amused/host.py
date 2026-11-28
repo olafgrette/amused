@@ -73,16 +73,19 @@ def prepare_state() -> Path:
 
 
 @contextmanager
-def exclusive(path, flags):
+def exclusive(path, flags, *, retry_delays=()):
     fd = os.open(path, flags | os.O_NOFOLLOW, 0o600)
     try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            acquired = False
-        else:
-            acquired = True
-        yield acquired
+        for delay in (0, *retry_delays):
+            if delay:
+                time.sleep(delay)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                continue
+            yield True
+            return
+        yield False
     finally:
         os.close(fd)
 
@@ -119,6 +122,8 @@ def _saved_identity(directory, pairing):
 def _read_token(directory):
     try:
         token = config.sdk_token(directory)
+    except UnicodeError:
+        raise StateError("SDK token is not valid UTF-8") from None
     except ValueError as exc:
         raise StateError(str(exc)) from exc
     if not token:
@@ -161,13 +166,17 @@ def _bluetooth_setup():
         raise SystemExit(REJECTED_SDK_TOKEN)
 
 
-def pair(directory):
+def pair(directory, *, staging=False):
+    from .commissioning import recover_for_host
+
     with exclusive(directory, os.O_DIRECTORY) as acquired:
         # Even a corrupt record may contain the only copy of rotated tokens.
         if _private_file(directory / config.PAIRING_FILE):
             raise StateError("a pairing record already exists")
         if not acquired:
             raise StateError("another process owns the pairing state")
+        if recover_for_host(directory, None):
+            raise StateError("a remote commissioning attempt owns the pairing state")
         _saved_identity(directory, None)
         _token_for_pairing(directory)
         # SDK pair() can return with a provisioning thread still running. Fork
@@ -175,7 +184,11 @@ def pair(directory):
         # even if the parent dies, and all SDK threads exit before we release it.
         worker = multiprocessing.get_context("fork").Process(target=_bluetooth_setup)
         worker.start()
+        interrupted = False
+
         def stop_worker(*_):
+            nonlocal interrupted
+            interrupted = True
             worker.terminate()
 
         previous = {sig: signal.signal(sig, stop_worker) for sig in (signal.SIGTERM, signal.SIGINT)}
@@ -189,18 +202,25 @@ def pair(directory):
             for sig, handler in previous.items():
                 signal.signal(sig, handler)
             worker.close()
+        if staging and interrupted:
+            # The laptop may have a valid record. Leave import to explicit resume.
+            raise KeyboardInterrupt
         # The SDK writes the record before sending the last Bluetooth ACK.
         # An interruption between those events can still leave a valid pairing.
         if not _private_file(directory / config.PAIRING_FILE):
             if exitcode == REJECTED_SDK_TOKEN:
                 (directory / config.SDK_TOKEN_FILE).unlink()
+                if staging:
+                    raise StateError("Target SDK token rejected. Replace the token on the target and "
+                                     "release this attempt with --release before starting a new pairing.")
                 raise StateError("SDK token rejected; run pairing with a replacement token")
             raise StateError("Bluetooth setup ended without a committed pairing")
         saved = config.load_json(config.PAIRING_FILE, directory)
         if problem := config.pairing_problem(saved):
             raise StateError(problem)
         _saved_identity(directory, saved)
-        print("Pairing committed. Run amused status to check registration.")
+        if not staging:
+            print("Pairing committed. Run amused status to check registration.")
 
 
 def _advertised_provider_specs(commands):
@@ -483,12 +503,15 @@ class Host:
             self.service.stop()
 
     async def _run_saved(self):
+        from .commissioning import recover_for_host
+
         directory = self.directory
         saved = None
         if _private_file(directory / config.PAIRING_FILE):
             saved = config.load_json(config.PAIRING_FILE, directory)
             if problem := config.pairing_problem(saved):
                 raise StateError(problem)
+        pending = recover_for_host(directory, saved)
         ident = _saved_identity(directory, saved) or identity.load_or_create(directory)
         self.identity = ident
         self.node_id = ident.node_id
@@ -496,7 +519,7 @@ class Host:
             self._pending_identity = False
             self.on_identity_available()
         if saved is None:
-            self.state = "unpaired"
+            self.state = "pairing" if pending else "unpaired"
             return
         token = _read_token(directory) if _private_file(directory / config.SDK_TOKEN_FILE) else None
         self.service = ShellService(ident, token, self.providers)
