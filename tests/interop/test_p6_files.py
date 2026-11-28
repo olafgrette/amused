@@ -7,12 +7,15 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import random
 import subprocess
 import tempfile
 import time
 import unittest
 from unittest.mock import patch
+import uuid
 import wave
+import zlib
 
 from musegadget import config, identity, muse_api, service, tls
 from musegadget.link_client import LinkSession
@@ -30,6 +33,7 @@ TEXT = "This is a file transfer check."
 PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGPg"
                        "CWkCAAFSAOMZP9FhAAAAAElFTkSuQmCC")
 BINARY = bytes(range(256)) * 2048 + b"\r\n\x00\xff"
+LARGE_IMAGE_BYTES = 4 * 1024 * 1024
 
 
 class FileMuse(p5.FakeMuse):
@@ -153,10 +157,11 @@ class RustFileTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(proc.returncode, 0, stderr.decode())
         return json.loads(stdout)
 
-    async def failed(self, proc, reason):
+    async def failed(self, proc, *reasons):
         stdout, stderr = await proc.communicate()
         self.assertEqual((proc.returncode, stdout), (1, b""), stderr.decode())
-        self.assertIn(reason, stderr.decode())
+        for reason in reasons:
+            self.assertIn(reason, stderr.decode())
 
     async def multipart_upload(self):
         post = await self.request("POST", "/fs/upload")
@@ -301,6 +306,63 @@ class RustFileTests(unittest.IsolatedAsyncioTestCase):
         result = {"is_thread": True, "session_id": SESSION, "message_id": "msg-" + str(stream)}
         self.link.respond(stream, 200, {"result": result})
         return result
+
+    async def large_image_upload(self):
+        # Insert a private ancillary chunk before IEND. Distinct bytes across
+        # chunks make reordered or repeated writes visible in the comparison.
+        size = LARGE_IMAGE_BYTES - len(PNG) - 12
+        chunk = b"paDd" + random.Random(6).randbytes(size)
+        data = (PNG[:-12] + size.to_bytes(4, "big") + chunk
+                + zlib.crc32(chunk).to_bytes(4, "big") + PNG[-12:])
+        png = self.root / "large.png"
+        png.write_bytes(data)
+        proc = await self.launch("image", SESSION, png, TEXT)
+        stream, fields = await self.multipart_upload()
+        self.assertEqual(set(fields), {"path", "file"})  # No overwrite field.
+        self.assertTrue(fields["file"] == data, "uploaded bytes differ from the source PNG")
+        vm_path = fields["path"].decode()
+        file_id = uuid.UUID(Path(vm_path).stem)
+        self.assertEqual(file_id.version, 4)
+        self.assertEqual(vm_path, f"amused/{SESSION}/{file_id}.png")
+        self.opens.assert_called_once()
+        self.assertEqual(self.opens.call_args.args[2]["op"], "vm.upload")
+        return proc, stream, vm_path
+
+    async def image_reference_post(self, vm_path):
+        post = await self.request("POST", p5.SEND)
+        body = json.loads(post.value.body)
+        self.assertEqual((body["session_id"], body["device_id"]), (SESSION, self.host.node_id))
+        self.assertNotIn("items", body)
+        self.assertEqual(body["message"], f"This message references the image at VM path `{vm_path}`.\n\n{TEXT}")
+        return post.stream_id
+
+    async def test_large_image_upload_then_reference_message(self):
+        async with asyncio.timeout(20):
+            calls = self.enterContext(patch.object(self.api, "handle", wraps=self.api.handle))
+            proc, upload, vm_path = await self.large_image_upload()
+            self.link.respond(upload, 200)
+            post = await self.image_reference_post(vm_path)
+            ack = self.ack(post)
+            self.assertEqual(await self.finished(proc),
+                             {"bytes": LARGE_IMAGE_BYTES, "result": {**ack, "vm_path": vm_path}})
+            self.assertEqual([call.args[2] for call in calls.await_args_list], ["chat.send_text"])
+            self.assertEqual(self.link.starts, ["/fs/upload", p5.SEND])
+
+    async def test_large_image_lost_upload_ack_stops_before_chat(self):
+        async with asyncio.timeout(20):
+            proc, upload, vm_path = await self.large_image_upload()
+            self.link.deliver(ServiceFrame.reset(upload, Reset(reason="lost upload acknowledgement")))
+            await self.failed(proc, "transfer outcome unknown", vm_path)
+            self.assertEqual(self.link.starts, ["/fs/upload"])
+
+    async def test_large_image_lost_chat_ack_reports_confirmed_file(self):
+        async with asyncio.timeout(20):
+            proc, upload, vm_path = await self.large_image_upload()
+            self.link.respond(upload, 200)
+            post = await self.image_reference_post(vm_path)
+            self.link.deliver(ServiceFrame.reset(post, Reset(reason="lost chat acknowledgement")))
+            await self.failed(proc, f"image uploaded to {vm_path}", "chat send outcome unknown")
+            self.assertEqual(self.link.starts, ["/fs/upload", p5.SEND])
 
     async def test_lost_image_ack_has_no_replay(self):
         async with asyncio.timeout(10):
