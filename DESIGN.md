@@ -2,6 +2,8 @@
 
 **Design draft.** AMuseD makes one Linux host available to Muse as one paired gadget. A Python daemon owns the connection. Local programs can use it to call Muse and can optionally expose typed commands for Muse to call on the host.
 
+Links to source files and test fixtures in this document resolve from the root of the daemon checkout or extracted source archive.
+
 ## Decisions made
 
 - **One pairing per host.** Core owns the gadget identity, device credentials, token rotation, and registered Muse control session. Providers can start and stop independently.
@@ -48,7 +50,7 @@ The private JSON-RPC design uses bounded, length-prefixed control frames on one 
 | Core → provider | `provider.describe` | Return the complete current command set with descriptions, required and optional parameters, and optional deadlines. An empty set is valid. |
 | Provider → core | `provider.commands_changed` | Invalidate the previous description. Core requests a fresh one from the same connection. |
 | Core → provider | `provider.invoke` | The request params contain three required fields. `command` names the command, `args` is its JSON object of arguments, and `timeout_ms` is the remaining positive local time budget in milliseconds at dispatch. Return a bounded result or error. |
-| Client or provider → core | `muse.*` | Use the host pairing for granted chat, media and VM operations. A send returns the upstream acknowledgement with its correlation fields. A subscription signals readiness, yields SDK events, and reports interruption. |
+| Client or provider → core | `chat.*`, `transfer.*`, `vm.*` and `call.*` | Use the host pairing for granted chat, media and VM operations. A send returns the upstream acknowledgement with its correlation fields. A subscription signals readiness, yields SDK events, and reports interruption. |
 | Client or provider ↔ core | File transfer | Open an authorized upload or download. Correlate the pipe FD, completion, and cancellation with a transfer ID scoped to the control connection. |
 
 Each peer keeps reading while handlers run. Requests use connection-scoped IDs. Core can route a nested file or chat request while a provider is handling an invocation. Only the incoming Muse command occupies an SDK invocation slot. The Rust SDK handles framing, correlation, disconnects, and subscription termination. Deadlines and bounded queues limit resource use. A slow subscriber gets an explicit interruption so its consumer can decide how to recover.
@@ -189,7 +191,7 @@ A side chat separates conversation history. If that chat can invoke the host gad
 
 ### `amused-dms`
 
-**User interaction.** In the desktop panel, the user asks Muse to set the volume to 30%. The DMS process is both a chat client and a command provider. It can keep the existing QML socket and run with the graphical session while core owns the pairing. [Desktop commands][dms-actions] · [Graphical session unit][dms-unit]
+**User interaction.** In the desktop panel, the user asks Muse to set the volume to 30%. The DMS process is both a chat client and a command provider. It can keep the existing QML socket and run with the graphical session while core owns the pairing.
 
 | Step | Request and observable result |
 | --- | --- |
@@ -197,13 +199,13 @@ A side chat separates conversation history. If that chat can invoke the host gad
 | 2. QML → Rust client | The panel writes `{"op":"send","id":"ui1","text":"Set the volume to 30%"}` to its local socket. The provider tracks `ui1` as the pending UI row and chooses its dedicated side chat `S1`. It allows one pending user turn there. |
 | 3. Rust client → core → Muse | For an existing thread, await `chat.subscribe(S1)` readiness before `chat.send_text(S1, text)`. For a new thread, send once, validate its acknowledgement, then subscribe. An illustrative acknowledgement is `{"message_id":"U1","session_id":"S1","is_thread":true}`. Bind the local row to `U1`. On an existing subscription, buffer early events until their parent can be matched to the acknowledgement. |
 | 4. Muse → core → Rust provider → audio service | Muse calls `desktop.volume({"percent":30})`. Core routes the callback on the same socket while the chat stream stays open. The provider validates the range and runs `wpctl set-volume @DEFAULT_AUDIO_SINK@ 30%`. On exit 0 the existing action returns `{"action":"desktop.volume"}` as its payload. On failure it returns an error to Muse. |
-| 5. Provider → core → Muse → QML | Core returns the tool result to the invoking agent. Muse writes a reply in `S1`. The Rust chat client receives the reply events, binds assistant message `A1` to `U1`, and updates the same assistant row as text arrives and settles. From a **phone** chat, only step 4 and the tool result traverse DMS. Muse answers on the phone. No message is injected into the panel chat. [DMS chat correlation and fixtures][dms-tests] |
+| 5. Provider → core → Muse → QML | Core returns the tool result to the invoking agent. Muse writes a reply in `S1`. The Rust chat client receives the reply events, binds assistant message `A1` to `U1`, and updates the same assistant row as text arrives and settles. From a **phone** chat, only step 4 and the tool result traverse DMS. Muse answers on the phone. No message is injected into the panel chat. [Chat interoperability tests](tests/interop/test_p5_chat.py) |
 
-There is a delivery gap on the very first turn. A new thread can produce a reply between the creating send and subscription readiness. The SDK does not guarantee replay for that interval. The panel can show that submission succeeded and reply delivery is uncertain, then time out without resending a command that may have already run. [DMS delivery limits][dms-limits]
+There is a delivery gap on the very first turn. A new thread can produce a reply between the creating send and subscription readiness. The SDK does not guarantee replay for that interval. The panel can show that submission succeeded and reply delivery is uncertain, then time out without resending a command that may have already run. [First-turn and subscription behavior](#p3-delivery-and-acceptance)
 
 Two graphical sessions can claim the same command name. Muse supplies no seat on an invocation, and a UID cannot distinguish two sessions of the same user. The proposed ownership rule in Appendix B keeps the first authorized claimant until it releases the commands. This gives callers a stable destination but does not identify the foreground desktop.
 
-Logging out withdraws the desktop commands. Publishing a changed catalog can end subscriptions on the shared Muse session. Subscribers need a terminal interruption event even when another provider caused the reconnect. [DMS chat client][dms-chat] · [SDK stream teardown][stream-end]
+Logging out withdraws the desktop commands. Publishing a changed catalog can end subscriptions on the shared Muse session. Subscribers need a terminal interruption event even when another provider caused the reconnect. [SDK stream teardown][stream-end]
 
 **Review case.** With a fake volume action, submit 30% from the panel and issue a 25% phone command while the panel turn is still open. Both command results must reach Muse. Only the panel reply should appear in QML. Also connect a second provider claiming the same commands. Under the proposed ownership rule the original owner keeps the route. Logging it out and publishing the withdrawal must interrupt the subscriber without resending the prompt.
 
@@ -227,8 +229,8 @@ Polling status or looking up a job fits the existing invocation contract. An uns
 
 | Question | Finding |
 | --- | --- |
-| Can a provider implement these interactions from the proposed Rust surface? | Yes for desktop actions, chat submission and observable replies, ticket-bound Discord posting, and coding operations with recoverable jobs. The examples require registration status, subscription readiness, independent nested calls, and transfer completion after EOF. A generic `muse.*` entry alone leaves those behaviors unspecified. |
-| Can two teams independently implement the transfer exchange? | Appendix D supplies a common framing rule, message sequence, and race outcomes. The proposed contract still needs a cross-language interoperability check. |
+| Can a provider implement these interactions from the proposed Rust surface? | Yes for desktop actions, chat submission and observable replies, ticket-bound Discord posting, and coding operations with recoverable jobs. The examples require registration status, subscription readiness, independent nested calls, and transfer completion after EOF. |
+| Can two teams independently implement the transfer exchange? | Appendix D supplies a common framing rule, message sequence, and race outcomes. The Python broker and Rust client exercise the exchange in the [interoperability suite](tests/interop). |
 | Which user-visible promises depend on Muse? | Reading generated output by VM path requires a server-enabled file endpoint and a generator that places the file under its root. First-turn events can precede the first subscription. A later unsolicited job notice needs an explicit chat destination because invocations carry no originating chat. |
 
 ## Appendix D. Proposed v1 transfer wire format
@@ -354,11 +356,6 @@ The provider test holds all four incoming invocations open. Each handler sends t
 [discord-protocol]: https://github.com/olafgrette/muse-discord/blob/5e7fcde/PROTOCOL.md
 [image-input]: https://github.com/facebookincubator/muse-gadget-sdk/blob/a5f809f621c4cbdbd37336fe17e7cdb74cebf3fe/linux/src/musegadget/link_client.py#L445-L470
 [param-types]: https://github.com/facebookincubator/muse-gadget-sdk/blob/a5f809f621c4cbdbd37336fe17e7cdb74cebf3fe/linux/src/musegadget/commands.py#L150-L161
-[dms-actions]: ../../dms-muse-plugin/src/dms_muse/actions.py
-[dms-unit]: ../../dms-muse-plugin/systemd/dms-muse.service
-[dms-chat]: ../../dms-muse-plugin/src/dms_muse/chat.py
-[dms-tests]: ../../dms-muse-plugin/tests/test_chat.py
-[dms-limits]: ../../dms-muse-plugin/README.md#behavior-and-limits
 [stream-end]: https://github.com/facebookincubator/muse-gadget-sdk/blob/a5f809f621c4cbdbd37336fe17e7cdb74cebf3fe/linux/src/musegadget/link_client.py#L289-L300
 [control-budget]: https://github.com/facebookincubator/muse-gadget-sdk/blob/a5f809f621c4cbdbd37336fe17e7cdb74cebf3fe/linux/src/musegadget/link_client.py#L68-L75
 [executor]: https://github.com/facebookincubator/muse-gadget-sdk/blob/a5f809f621c4cbdbd37336fe17e7cdb74cebf3fe/linux/src/musegadget/executor.py#L176-L229

@@ -1,13 +1,16 @@
 # AMuseD
 
-AMuseD exposes a Linux host to Muse through one Gadget SDK pairing. The Python service owns the pairing state and routes commands to connected providers. A socket-activated process runs `system.run` as the configured login account. The operator uses `amused rpc` for raw JSON-RPC and `amused sdk` for named terminal commands. [Design and milestones](DESIGN.md#appendix-e-implementation-phases)
+AMuseD connects a Linux host to Muse through one Gadget SDK pairing. The daemon owns the pairing and routes commands to local providers over a Unix socket. Operators can send chat messages and transfer files with the `amused` CLI. A socket-activated process runs `system.run` with the configured login account's permissions.
+
+Start with the [pairing host installation](#install-on-a-pairing-host) or [headless pairing over SSH](#pair-a-headless-host-from-a-laptop). Provider authors can inspect the [local wire protocol](DESIGN.md#wire-contract).
 
 ## Develop and test
 
-Use Linux, Python 3.11 or newer, and uv. For the full suite, install a Rust toolchain and check out `amused-sdk-rs/` alongside this repository. From the daemon repository, run the Python tests, including the Python/Rust socket exchanges.
+Use Linux, Python 3.11 or newer, Git and uv. For the full suite, install a Rust toolchain and check out `amused-sdk-rs/` alongside this repository. From the daemon repository, fetch the pinned dependencies before running the tests. The interoperability fixtures build their Rust peers offline.
 
 ```sh
 uv sync --locked
+cargo fetch --locked --manifest-path "${AMUSED_SDK_RS_DIR:-../amused-sdk-rs}/Cargo.toml"
 uv run --locked python -m unittest discover -s tests -v
 ```
 
@@ -46,7 +49,7 @@ amused rpc call transfer.open --params '{"op":"vm.download","source":{"vm_path":
 
 For duplex tests, use `amused rpc stream --help` for request IDs, callback replies, and file mappings. Run `amused sdk list --json` to inspect each operation's grant and backend requirements.
 
-The offline acceptance harness runs the same CLI against a local broker and a simulated Muse session. Add `--session 7821eaaa-457d-43ae-a60c-7603d15eb22d` to exercise its existing-chat fixture. Use UUIDs for live side-chat IDs. The deployed VM returned HTTP 400 during lookup for the harness's earlier prefixed ID.
+The offline acceptance harness runs the CLI against a local broker and a simulated Muse session. Add `--session "$(cat /proc/sys/kernel/random/uuid)"` to exercise its existing-chat fixture.
 
 ```sh
 uv run --locked python tests/acceptance/p3_turn.py --fake-model --node-id fixture
@@ -64,7 +67,7 @@ Configure command namespaces in `/etc/amused/providers.json`. The following exam
 {"providers":{"example":["p4"]}}
 ```
 
-Replace the file atomically, then reload provider grants. On an existing P3 installation, install the P4 service unit once with `sudo install -m 0644 systemd/amused.service /etc/systemd/system/` and run `sudo systemctl daemon-reload` to enable the reload command. For a foreground development daemon, set `AMUSED_PROVIDER_CONFIG` to the file's absolute path and send SIGHUP to its running PID. The provider grant gives the account access to the socket and `status.get`. The separate operator grant controls access to Muse chat, files and media.
+Replace the file atomically, then reload provider grants. On installations that predate `ExecReload`, install the current `amused.service` unit and run `sudo systemctl daemon-reload` first. For a foreground development daemon, set `AMUSED_PROVIDER_CONFIG` to the file's absolute path and send SIGHUP to its running PID. The provider grant gives the account access to the socket and `status.get`. The separate operator grant controls access to Muse chat, files and media.
 
 ```sh
 sudo systemctl reload amused.service
@@ -75,7 +78,7 @@ Start the provider under the configured account. Core requests its complete desc
 
 If Muse rejects a registration, inspect `catalog.rejected.commands`. Muse reports rejection for the whole catalog. The broker registers a reduced catalog so the shell can recover. A withheld definition becomes eligible again when the provider changes it or the daemon restarts. A daemon using a separate state directory starts with no provider grants unless you set `AMUSED_PROVIDER_CONFIG`.
 
-To run the P4 live acceptance check, grant the test account the `p4` namespace. Use the P3 operator login to run the harness. It starts the Rust witness, waits for publication, sends one fresh side-chat turn, and compares Muse's answer with the provider's recorded request and random receipt. It stops the witness and waits for withdrawal.
+To run the live provider acceptance check from source, grant the operator login the `p4` namespace. Run the harness as that login. It starts the Rust example, waits for publication, sends one fresh side-chat turn, and compares Muse's answer with the provider's recorded request and random receipt. It stops the provider and waits for withdrawal.
 
 ```sh
 cargo build --locked --manifest-path ../amused-sdk-rs/Cargo.toml --example p4_provider
@@ -84,23 +87,29 @@ python tests/acceptance/p4_provider.py --live --node-id "$node_id" \
     --cli /opt/amused/bin/amused --provider ../amused-sdk-rs/target/debug/examples/p4_provider
 ```
 
-### Upgrade a paired host and verify the installed package
+## Upgrade a paired host and verify the installed package
 
-Run these commands from this repository as the login account already selected for the shell runner. The upgrade uses the existing `/opt/amused` environment, keeps a rollback copy, and restarts the broker. It requires administrator access, `uv`, and Linux `setfacl`.
+Run the upgrade as the login account already selected for the shell runner. It uses the existing `/opt/amused` environment, keeps a rollback copy, and restarts the broker. It requires administrator access, `uv`, and Linux `setfacl`.
+
+For a downloaded wheel, pass its path to the installed upgrade script. Older installations can use `systemd/upgrade-paired-host` from the matching release source archive.
+
+```sh
+sudo bash /opt/amused/share/amused/systemd/upgrade-paired-host ./amused-0.1.0-py3-none-any.whl "$(id -un)"
+```
+
+To build the wheel locally, run the following from the daemon checkout or extracted source root.
 
 ```sh
 release_dir="$(mktemp -d)"
 uv build --wheel --out-dir "$release_dir"
 sudo bash systemd/upgrade-paired-host "$release_dir"/amused-*.whl "$(id -un)"
-export PATH="/opt/amused/bin:$PATH"
-amused sdk status
 ```
 
-Once status shows `registered`, run the live acceptance check with the returned node ID. The harness creates a private file with a fresh random value and sends only its path and the target node ID to Muse. It verifies the value in the correlated reply, then deletes the file. This test needs no phone interaction.
+After either upgrade, run `/opt/amused/bin/amused sdk status` and check for `registered`. For the optional live acceptance check, open the matching daemon checkout or unpack the release source archive and change into its root. The harness in `tests/acceptance/` creates a private file with a random value, sends its path and the target node ID to Muse, verifies the correlated reply, then deletes the file.
 
 ```sh
-node_id="$(amused sdk status | python -c 'import json, sys; print(json.load(sys.stdin)["node_id"])')"
-python tests/acceptance/p3_turn.py --live --node-id "$node_id" \
+node_id="$(/opt/amused/bin/amused sdk status | /opt/amused/bin/python -c 'import json, sys; print(json.load(sys.stdin)["node_id"])')"
+/opt/amused/bin/python tests/acceptance/p3_turn.py --live --node-id "$node_id" \
     --cli /opt/amused/bin/amused --timeout 120
 ```
 
@@ -108,20 +117,24 @@ If the installer reports an error, read its rollback status first. To restore a 
 
 ## Install on a pairing host
 
-The commands below target a first installation on a systemd host. The login account selected for the shell retains its normal host permissions. Every Muse context able to invoke this gadget can use that account's shell. Install BlueZ, the distribution's Python D-Bus and GObject bindings, and uv. Use the system Python for the production environment so BLE pairing can load those bindings. [Service accounts and permissions](systemd/README.md) · [Linux Gadget SDK](https://github.com/facebookincubator/muse-gadget-sdk/blob/a5f809f621c4cbdbd37336fe17e7cdb74cebf3fe/linux/README.md)
+For a first installation, use a Linux systemd host with Python 3.11 or newer, Git, uv and `setfacl`. For local pairing, install BlueZ and the distribution's Python D-Bus and GObject bindings. Use the system Python so pairing can load those bindings. Every Muse context able to invoke this gadget can use the selected login account's shell. [Service accounts and permissions](systemd/README.md) · [Linux Gadget SDK](https://github.com/facebookincubator/muse-gadget-sdk/blob/a5f809f621c4cbdbd37336fe17e7cdb74cebf3fe/linux/README.md)
 
-From a checkout, as the intended login user:
+Download the AMuseD wheel from [GitHub Releases](https://github.com/olafgrette/amused/releases). The `amused` distribution on PyPI belongs to a separate project. Run these commands from the directory containing the downloaded wheel, as the login user selected for the shell.
 
 ```sh
 login_account="$(id -un)"
 sudo useradd --system --user-group --home-dir /var/lib/amused --no-create-home --shell /usr/sbin/nologin amused
-sudo uv venv --python /usr/bin/python --system-site-packages /opt/amused
-sudo env UV_PROJECT_ENVIRONMENT=/opt/amused uv sync --locked --no-dev --no-editable
-sudo install -m 0644 systemd/amused.service systemd/amused-shell@.socket systemd/amused-shell@.service /etc/systemd/system/
+sudo sh -c 'umask 022; exec uv venv --python /usr/bin/python3 --system-site-packages /opt/amused'
+sudo sh -c 'umask 022; exec uv pip install --no-cache --link-mode copy --python /opt/amused/bin/python "$1"' sh ./amused-0.1.0-py3-none-any.whl
+sudo -u amused /opt/amused/bin/amused sdk list --json
+unit_dir=/opt/amused/share/amused/systemd
+sudo install -m 0644 "$unit_dir/amused.service" "$unit_dir/amused-shell@.socket" "$unit_dir/amused-shell@.service" /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now "amused-shell@$(systemd-escape "$login_account").socket" amused.service
 sudo -u amused /opt/amused/bin/amused pair
 ```
+
+For a source installation, unpack the source archive or use the daemon checkout. In its root, use `sudo sh -c 'umask 022; export UV_PROJECT_ENVIRONMENT=/opt/amused; exec uv sync --no-cache --link-mode copy --locked --no-dev --no-editable'` for the package installation step. Both routes install the Muse Gadget SDK from the Git revision declared in `pyproject.toml`.
 
 Pair from the Muse phone app when the CLI displays the BLE name. The CLI prompts for the SDK token with input hidden on first use. The daemon picks up the saved pairing. Run the status command until it reports `registered`, record the node ID, then restart the daemon.
 

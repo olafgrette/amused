@@ -6,10 +6,17 @@ build-backend = "setuptools.build_meta"
 name = "amused"
 version = "0.1.0"
 description = "Linux host daemon for Muse Gadget"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 requires-python = ">=3.11"
 dependencies = [
     "musegadget @ git+https://github.com/facebookincubator/muse-gadget-sdk.git@a5f809f621c4cbdbd37336fe17e7cdb74cebf3fe#subdirectory=linux",
 ]
+
+[project.urls]
+Repository = "https://github.com/olafgrette/amused"
+Releases = "https://github.com/olafgrette/amused/releases"
 
 [project.scripts]
 amused = "amused.cli:main"
@@ -17,3 +24,12 @@ amused-shell-runner = "amused.runner:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.data-files]
+"share/amused" = ["README.md", "DESIGN.md"]
+"share/amused/systemd" = [
+    "systemd/*.service",
+    "systemd/*.socket",
+    "systemd/README.md",
+    "systemd/upgrade-paired-host",
+]
