@@ -13,7 +13,7 @@ from unittest.mock import patch
 import wave
 
 from musegadget.link_client import DeviceDescription, HttpStream, LinkSession
-from musegadget.noise import ApplicationResponse, BodyChunk, DecryptedFrame, Header, Reset, ResetCode
+from musegadget.noise import ApplicationResponse, BodyChunk, DecryptedFrame, Header, ResetCode
 from musegadget.streaming import MAX_SEND_BYTES, StreamingRequest
 from musegadget.voice_call import FRAME_SAMPLES, SAMPLE_RATE
 
@@ -1088,6 +1088,7 @@ class CliExtrasTests(unittest.IsolatedAsyncioTestCase):
         import os
         from amused.broker import serve_local
         from amused.operator_api import OperatorAPI
+        from amused.providers import ProviderRegistry
         from amused.rpc_client import RpcClient
 
         session = _FakeSession(node_id="homelink-e2e123")
@@ -1115,11 +1116,8 @@ class CliExtrasTests(unittest.IsolatedAsyncioTestCase):
         session.request_handler = handle_req
         session.stream_http_handler = handle_stream_http
 
-        fake_host = type(
-            "FakeHost",
-            (),
-            {"service": type("S", (), {"shell": type("Sh", (), {"session": session})()})()},
-        )()
+        service = SimpleNamespace(shell=SimpleNamespace(session=session))
+        fake_host = SimpleNamespace(providers=ProviderRegistry(), service=service)
         api = OperatorAPI(fake_host)
 
         with tempfile.TemporaryDirectory() as tmp:

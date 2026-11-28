@@ -108,7 +108,8 @@ class BrokerTests(unittest.IsolatedAsyncioTestCase):
                     await loop.create_future()
 
                 path = Path(tmp) / "control.sock"
-                service = serve_local(path, dict, provider_uids={os.getuid()}, on_provider=provider)
+                service = serve_local(path, dict, provider_grants={os.getuid(): {"test"}},
+                                      on_provider=provider)
                 async with service, asyncio.timeout(2):
                     with socket.socket(socket.AF_UNIX) as peer:
                         peer.setblocking(False)

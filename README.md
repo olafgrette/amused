@@ -14,7 +14,7 @@ cargo fetch --locked --manifest-path "${AMUSED_SDK_RS_DIR:-../amused-sdk-rs}/Car
 uv run --locked python -m unittest discover -s tests -v
 ```
 
-The interoperability tests build the Rust example from the sibling checkout. Set `AMUSED_SDK_RS_DIR` to use a checkout elsewhere. The SDK's own suite runs with `cargo test --locked` from its repository root.
+Set `AMUSED_SDK_RS_DIR` to use an SDK checkout elsewhere. The SDK's own suite runs with `cargo test --locked` from its repository root.
 
 To try local status as an ordinary user, pick an empty, private directory. The same environment must be set in the terminal running `status`.
 
@@ -61,10 +61,10 @@ The daemon resolves the operator account at startup. If the journal reports `ope
 
 ## Publish provider commands
 
-Configure command namespaces in `/etc/amused/providers.json`. The following example allows processes running as the Unix account `example` to publish commands under `p4.`, including `p4.probe`. The SDK reserves the `system`, `file`, `device`, and `link` namespaces. The account must exist and the daemon must be able to read the file. Keep it owned by root and writable only by root.
+Configure command namespaces in `/etc/amused/providers.json`. This example grants the Unix account `example` the `demo` namespace used by the Rust SDK quickstart's `demo.ping` command. The SDK reserves the `system`, `file`, `device`, and `link` namespaces. The account must exist and the daemon must be able to read the file. Keep it owned by root and writable only by root.
 
 ```json
-{"providers":{"example":["p4"]}}
+{"providers":{"example":["demo"]}}
 ```
 
 Replace the file atomically, then reload provider grants. On installations that predate `ExecReload`, install the current `amused.service` unit and run `sudo systemctl daemon-reload` first. For a foreground development daemon, set `AMUSED_PROVIDER_CONFIG` to the file's absolute path and send SIGHUP to its running PID. The provider grant gives the account access to the socket and `status.get`. The separate operator grant controls access to Muse chat, files and media.

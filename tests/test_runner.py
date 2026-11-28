@@ -51,6 +51,7 @@ class RunnerTests(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.path = self.tmp / "runner.sock"
+        self.client = runner.RunnerClient()
         self.enterContext(patch.dict(os.environ, {
             "AMUSED_RUNNER_SOCKET": str(self.path),
             "AMUSED_TEST_SENTINEL": "private",
@@ -68,7 +69,7 @@ class RunnerTests(unittest.TestCase):
         return sock
 
     def call(self, **params):
-        result = runner.invoke_shell(params, 5000)
+        result = self.client.invoke(params, 5000)
         self.assertTrue(result["ok"], result.get("error"))
         return result["payload"]
 
@@ -120,7 +121,7 @@ class RunnerTests(unittest.TestCase):
     def test_timeout_kills_process_group_and_cannot_exceed_caller_budget(self):
         self.start()
         self.call(command=":")  # Wait for the activated process before the short call.
-        result = runner.invoke_shell({
+        result = self.client.invoke({
             "command": 'sleep 10 & printf "%s" "$!"; wait',
             "cwd": str(self.tmp), "timeout_ms": 600000,
         }, 300)
@@ -169,7 +170,7 @@ class RunnerTests(unittest.TestCase):
                 executor = sdk_executor.Executor(sdk_executor.Account.current())
                 slots = threading.BoundedSemaphore(1)
                 slots.acquire()
-                call = workers.submit(runner.invoke_shell, {"command": "sleep 2"}, 800)
+                call = workers.submit(self.client.invoke, {"command": "sleep 2"}, 800)
                 conn, _ = listener.accept()
                 runner._handle(conn, executor, slots)
                 result = call.result(1)
@@ -178,7 +179,7 @@ class RunnerTests(unittest.TestCase):
 
     def test_socket_mode_does_not_grant_another_uid_shell_access(self):
         self.enterContext(running_socket(self.path, os.getuid() + 1))
-        result = runner.invoke_shell({"command": ": > ran", "cwd": str(self.tmp)}, 5000)
+        result = self.client.invoke({"command": ": > ran", "cwd": str(self.tmp)}, 5000)
         self.assertFalse(result["ok"])
         self.assertFalse((self.tmp / "ran").exists())
 
@@ -213,7 +214,7 @@ class RunnerTests(unittest.TestCase):
             while len(list(self.tmp.glob("started*"))) < runner.MAX_ACTIVE:
                 self.assertLess(time.monotonic(), until)
                 time.sleep(0.01)
-            busy = runner.invoke_shell({"command": ": > ran", "cwd": str(self.tmp)}, 1000)
+            busy = self.client.invoke({"command": ": > ran", "cwd": str(self.tmp)}, 1000)
             self.assertEqual(busy, {"ok": False, "error": "busy: shell runner is full"})
             gate.write(b"x" * runner.MAX_ACTIVE)
             until = time.monotonic() + 2
@@ -222,7 +223,7 @@ class RunnerTests(unittest.TestCase):
                 time.sleep(0.01)
         until = time.monotonic() + 2
         while True:
-            recovered = runner.invoke_shell({"command": ":"}, 1000)
+            recovered = self.client.invoke({"command": ":"}, 1000)
             if recovered["ok"]:
                 break
             self.assertIn("busy", recovered["error"])
@@ -265,7 +266,7 @@ class RunnerTests(unittest.TestCase):
             listener.bind(str(self.path))
             listener.listen()
             listener.settimeout(2)
-            call = workers.submit(runner.invoke_shell, {"command": ":"}, 5000)
+            call = workers.submit(self.client.invoke, {"command": ":"}, 5000)
             with listener.accept()[0] as conn:
                 self.assertEqual(recv_frame(conn)[0], {"method": "shell.reserve"})
                 send_frame(conn, runner.error("unsupported shell runner method"))
@@ -301,7 +302,7 @@ class RunnerTests(unittest.TestCase):
             listener.listen()
             listener.settimeout(5)
             for reply, fd in replies:
-                future = pool.submit(runner.invoke_shell, {"command": ":"}, 5000)
+                future = pool.submit(self.client.invoke, {"command": ":"}, 5000)
                 with listener.accept()[0] as conn:
                     conn.settimeout(5)
                     self.assertEqual(recv_frame(conn)[0], {"method": "shell.reserve"})
@@ -315,7 +316,7 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(os.read(read_fd, 1), b"")
 
     def test_missing_runner_is_unavailable(self):
-        result = runner.invoke_shell({"command": ":"}, 100)
+        result = self.client.invoke({"command": ":"}, 100)
         self.assertFalse(result["ok"])
         self.assertIn("unavailable", result["error"])
 

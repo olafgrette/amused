@@ -1,4 +1,4 @@
-"""P3 broker chat operations and operator ``sdk chat`` CLI.
+"""Broker chat operations and operator ``sdk chat`` CLI.
 
 Broker: ``handle(peer, rid, method, params)`` uses ``peer.session()``,
 ``await peer.reply(rid, result)``, ``await peer.notify(method, params)``

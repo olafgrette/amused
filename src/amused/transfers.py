@@ -358,10 +358,6 @@ class Transfers:
         if record.task is None:
             record.task = task
 
-    async def open(self, rid, params):
-        """Reserve and run in the caller's task. Use ``start`` from the reader."""
-        await self._run(self._reserve(rid, params))
-
     def control(self, method, params):
         """Apply ``transfer.cancel`` or ``transfer.source_done``. Unknown IDs are ignored."""
         rid = params.get("transfer") if isinstance(params, dict) else None

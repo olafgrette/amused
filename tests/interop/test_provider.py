@@ -118,7 +118,7 @@ class RustProviderTests(unittest.IsolatedAsyncioTestCase):
                 try:
                     desc = await peer.call("provider.describe", {})
                     self.assertEqual(desc, {"commands": {"test.echo": {
-                        "description": "Phase 2 interop echo command",
+                        "description": "Interoperability echo command",
                         "required": {"marker": {
                             "type": "string",
                             "description": "Nonempty marker echoed by test.echo",
@@ -149,7 +149,7 @@ class RustProviderTests(unittest.IsolatedAsyncioTestCase):
                     exchange.set_result(None)
 
             async with serve_local(path, lambda: {"state": "unpaired"},
-                                   provider_uids={os.getuid()}, on_provider=exercise):
+                                   provider_grants={os.getuid(): {"test"}}, on_provider=exercise):
                 proc = await self.launch(path, "rpc")
                 await asyncio.wait_for(exchange, 10)
                 _, stderr = await asyncio.wait_for(proc.communicate(), 10)
@@ -184,7 +184,6 @@ class RustProviderTests(unittest.IsolatedAsyncioTestCase):
             ),
         }
         for case in ("fds", "fragmented", *expected_errors):
-            mode = "fds" if case in ("fds", "fragmented") else "malformed"
             with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
                 before = len(os.listdir("/proc/self/fd"))
                 path = Path(tmp) / "fixture.sock"
@@ -192,7 +191,7 @@ class RustProviderTests(unittest.IsolatedAsyncioTestCase):
                     server.bind(str(path))
                     server.listen()
                     server.setblocking(False)
-                    proc = await self.launch(path, mode)
+                    proc = await self.launch(path, "fds")
                     async with asyncio.timeout(10):
                         sock, _ = await asyncio.get_running_loop().sock_accept(server)
                         with sock:

@@ -37,8 +37,7 @@ LARGE_IMAGE_BYTES = 4 * 1024 * 1024
 
 
 class FileMuse(p5.FakeMuse):
-    """Share P5's handshake, registration channel and response encoder. Expose
-    request body chunks and resets so tests can stop a stream inside a body."""
+    """Expose request body chunks and resets so tests can stop a stream inside a body."""
 
     def __init__(self):
         super().__init__()

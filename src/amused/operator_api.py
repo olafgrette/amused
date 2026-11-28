@@ -1,7 +1,6 @@
 """Local operator capabilities for one paired host."""
 
 import asyncio
-import logging
 import os
 from pathlib import Path
 import pwd
@@ -9,9 +8,6 @@ import pwd
 from .broker import RpcError, SUPPORTED_OPERATIONS
 from .grants import read_config
 from .wire import WireError
-
-
-LOG = logging.getLogger(__name__)
 
 
 def operator_uid(path=Path("/etc/amused/operator")):
@@ -38,7 +34,7 @@ class OperatorAPI:
         from . import chat, extras, transfers
 
         self.host = host
-        self.providers = getattr(host, "providers", None)
+        self.providers = host.providers
         self._pending_identity = set()
         self.chat = chat
         self.extras = extras
@@ -95,15 +91,6 @@ class OperatorAPI:
         self._pending_identity.clear()
 
     async def inspect_provider(self, peer):
-        if self.providers is None:
-            try:
-                await peer.call("provider.describe", {})
-            except (RpcError, TimeoutError) as exc:
-                LOG.debug("provider.describe failed (%s)", type(exc).__name__)
-            except (OSError, EOFError, WireError):
-                return
-            await asyncio.Future()
-
         async def inspect():
             while not peer.closed:
                 await peer.description_changed.wait()

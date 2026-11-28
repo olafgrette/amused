@@ -535,7 +535,8 @@ class AdmissionTests(Base):
 
     async def test_unavailable_session_is_an_open_error(self):
         self.peer.current = None
-        await self.transfers.open("p1", {"op": "vm.download", "source": {"vm_path": "x"}})
+        self.transfers.start("p1", {"op": "vm.download", "source": {"vm_path": "x"}})
+        await self.peer.settle()
         self.assertEqual(self.peer.events, [("error", "p1", -32010, "Muse session is not connected",
                                              {"kind": "unavailable"})])
 

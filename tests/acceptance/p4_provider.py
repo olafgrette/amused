@@ -75,7 +75,7 @@ def catalog(cli, node, timeout):
         raise ProbeFailure("gadget node ID mismatch")
     catalogs = status.get("catalog")
     if not isinstance(catalogs, dict):
-        raise ProbeFailure("status lacks the P4 catalog")
+        raise ProbeFailure("status lacks the command catalog")
     names = []
     for key in ("local", "acknowledged"):
         commands = catalogs.get(key)

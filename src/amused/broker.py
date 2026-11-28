@@ -455,8 +455,8 @@ class _SocketACL:
 
 
 @contextlib.asynccontextmanager
-async def serve_local(path, status_callback, *, provider_uids=(), on_provider=None,
-                      api=None, operator_uid=None, provider_grants=None):
+async def serve_local(path, status_callback, *, on_provider=None, api=None,
+                      operator_uid=None, provider_grants=None):
     """Yield a synchronous grant replacer. Await its return value to wait for socket ACLs."""
     path = Path(path)
     clients = {}
@@ -490,7 +490,7 @@ async def serve_local(path, status_callback, *, provider_uids=(), on_provider=No
 
         def can_provide(uid):
             return ((api is not None and uid == operator_uid)
-                    or (on_provider is not None and (uid in grants or uid in provider_uids)))
+                    or (on_provider is not None and uid in grants))
 
         def at_capacity(uid):
             if len(clients) >= MAX_CONNECTIONS:

@@ -19,6 +19,7 @@ from musegadget.streaming import HTTPStatusError
 from amused import cli, rpc_client
 from amused.broker import RpcError, serve_local
 from amused.operator_api import OperatorAPI
+from amused.providers import ProviderRegistry
 from amused.rpc_client import RpcClient, add_parsers
 from amused.transfers import Transfers
 from amused.wire import WireError, recv_frame_async, send_frame_async
@@ -420,7 +421,8 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         registered.set()
         session = SimpleNamespace(registered=registered, stream_request=AsyncMock(
             side_effect=HTTPStatusError(404, b"")))
-        host = SimpleNamespace(service=SimpleNamespace(shell=SimpleNamespace(session=session)))
+        service = SimpleNamespace(shell=SimpleNamespace(session=session))
+        host = SimpleNamespace(providers=ProviderRegistry(), service=service)
         params = {"op": "vm.download", "source": {"vm_path": "missing"}, "expected_bytes": 100}
         reason = "Muse refused the request: HTTP 404"
         terminal = note("transfer.ended", transfer="p2", status="failed", reason=reason)

@@ -1,4 +1,4 @@
-"""P5 over a private broker socket. Only the remote Muse is simulated.
+"""Rust chat over a private broker socket. Only the remote Muse is simulated.
 
 VM discovery returns a fixture. An in-memory WebSocket replaces the TLS
 connection and its trust-store check. The pinned SDK performs its Noise

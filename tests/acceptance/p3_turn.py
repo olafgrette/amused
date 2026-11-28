@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Opt-in P3 challenge harness for the installed ``amused`` CLI.
+"""Side-chat challenge for the installed ``amused`` CLI.
 
 Live mode (explicit ``--live``) creates a private random nonce file under
 the login user's HOME, selects a fresh side chat, and asks Muse -- via
@@ -138,14 +138,6 @@ def evaluate(records, nonce, session):
     return ok, reason, ack
 
 
-def check_records(records, nonce, session=None):
-    ack_record = next((r for r in records if r.get("type") == "ack"), None)
-    ack = unwrap_ack(ack_record) if ack_record else {}
-    expected = session if session is not None else ack.get("session_id")
-    ok, _, _ = evaluate(records, nonce, expected)
-    return ok
-
-
 def fake_model(prompt, session):
     """Controlled fake: answer from the file path named in the prompt."""
     match = re.search(r"file at (\S+) and reply", prompt)
@@ -188,6 +180,7 @@ async def run_cli(prompt, session, timeout, prefix, env=None):
 async def run_fixture(prompt, sid, timeout, prefix, existing):
     from amused.broker import serve_local
     from amused.operator_api import OperatorAPI
+    from amused.providers import ProviderRegistry
 
     sent = asyncio.Event()
     records = fake_model(prompt, sid)
@@ -219,7 +212,8 @@ async def run_fixture(prompt, sid, timeout, prefix, existing):
 
     session = Session()
     session.registered.set()
-    host = SimpleNamespace(service=SimpleNamespace(shell=SimpleNamespace(session=session)))
+    service = SimpleNamespace(shell=SimpleNamespace(session=session))
+    host = SimpleNamespace(providers=ProviderRegistry(), service=service)
     with tempfile.TemporaryDirectory() as tmp:
         socket = Path(tmp) / "control.sock"
         async with serve_local(socket, dict, api=OperatorAPI(host), operator_uid=os.getuid()):

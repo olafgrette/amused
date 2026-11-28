@@ -14,7 +14,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent / "acceptance"))
 
-from musegadget.link_client import HttpStreamError, RequestRejected, SideChat
+from musegadget.link_client import HttpStreamError, SideChat
 
 from amused import chat
 from amused.broker import RpcError

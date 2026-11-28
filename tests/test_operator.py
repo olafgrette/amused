@@ -10,16 +10,17 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from amused.broker import Peer, RpcError, serve_local
+from amused.broker import Peer, serve_local
 from amused.catalog import SDK_OPERATIONS
 from amused.operator_api import OperatorAPI, operator_uid
+from amused.providers import ProviderRegistry
 from amused.rpc_client import RpcClient
 from amused.wire import recv_frame_async, send_frame_async
 
 
 class OperatorGrantTests(unittest.TestCase):
     def test_catalog_covers_every_operator_grant(self):
-        api = OperatorAPI(None)
+        api = OperatorAPI(SimpleNamespace(providers=ProviderRegistry()))
         documented = {grant for row in SDK_OPERATIONS for grant in row["grants"]}
         self.assertEqual(set(api.operations) - documented, set())
         for row in SDK_OPERATIONS:
@@ -99,31 +100,27 @@ class LocalOperatorTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_provider_keeps_operator_grants_after_describe_fails(self):
         identity = {"node_id": "fixture", "ble_name": "fixture", "setup_node_id": "setup"}
-        api = OperatorAPI(SimpleNamespace(identity=SimpleNamespace(**identity)))
+        api = OperatorAPI(SimpleNamespace(providers=ProviderRegistry(),
+                                          identity=SimpleNamespace(**identity)))
         call = Peer.call
-        for error_type in (RpcError, TimeoutError):
-            with self.subTest(error=error_type.__name__), tempfile.TemporaryDirectory() as tmp:
-                failed = asyncio.get_running_loop().create_future()
+        for refuse, reason in ((True, "unknown method"), (False, "provider.describe timed out")):
+            with self.subTest(reason=reason), tempfile.TemporaryDirectory() as tmp:
 
-                async def observe_describe(peer, method, params):
-                    try:
-                        timeout = 0.02 if error_type is TimeoutError else 2
-                        return await call(peer, method, params, timeout=timeout)
-                    except (RpcError, TimeoutError) as exc:
-                        failed.set_result(exc)
-                        raise
+                async def bounded_describe(peer, method, params):
+                    return await call(peer, method, params, timeout=2 if refuse else 0.02)
 
                 path = Path(tmp) / "control.sock"
-                with patch.object(Peer, "call", observe_describe):
-                    async with serve_local(path, dict, api=api, operator_uid=os.getuid(),
-                                           on_provider=api.inspect_provider), asyncio.timeout(3):
+                with patch.object(Peer, "call", bounded_describe):
+                    async with serve_local(path, dict, api=api, operator_uid=os.getuid()), asyncio.timeout(3):
                         async with RpcClient(path, role="provider") as client:
                             describe = await client.next_notification()
                             self.assertEqual(describe["method"], "provider.describe")
-                            if error_type is RpcError:
+                            if refuse:
                                 await client.send({"jsonrpc": "2.0", "id": describe["id"],
                                                    "error": {"code": -32601, "message": "unknown method"}})
-                            self.assertIsInstance(await failed, error_type)
+                            rejected = await client.next_notification()
+                            self.assertEqual(rejected["method"], "provider.description_rejected")
+                            self.assertEqual(rejected["params"], {"reason": reason})
                             self.assertEqual(await client.call("identity.get", {}), identity)
 
     async def test_handler_error_is_scoped_to_its_request(self):
@@ -161,6 +158,7 @@ class LocalOperatorTests(unittest.IsolatedAsyncioTestCase):
         class Host:
             service = None
             identity = Identity("02:00:00:00:aa:bb")
+            providers = ProviderRegistry()
 
             @staticmethod
             def status():
@@ -205,7 +203,8 @@ class LocalOperatorTests(unittest.IsolatedAsyncioTestCase):
                     yield b"audio" * 16384
 
         session = Session()
-        host = SimpleNamespace(service=SimpleNamespace(shell=SimpleNamespace(session=session)))
+        service = SimpleNamespace(shell=SimpleNamespace(session=session))
+        host = SimpleNamespace(providers=ProviderRegistry(), service=service)
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "control.sock"
             pic = Path(tmp) / "input.png"
@@ -254,7 +253,8 @@ class LocalOperatorTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.Event().wait()
 
         session = Session()
-        host = SimpleNamespace(service=SimpleNamespace(shell=SimpleNamespace(session=session)))
+        service = SimpleNamespace(shell=SimpleNamespace(session=session))
+        host = SimpleNamespace(providers=ProviderRegistry(), service=service)
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "control.sock"
             async with serve_local(path, dict, api=OperatorAPI(host), operator_uid=os.getuid()):

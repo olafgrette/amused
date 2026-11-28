@@ -132,10 +132,6 @@ class RunnerClient:
                 return error(f"unavailable: shell runner connection failed ({exc.strerror or str(exc)})")
 
 
-def invoke_shell(params: dict, timeout_ms: int | None) -> dict:
-    return RunnerClient().invoke(params, timeout_ms)
-
-
 def _shell_result(reply):
     if reply.get("ok") is False and isinstance(reply.get("error"), str):
         return error(reply["error"][:512])

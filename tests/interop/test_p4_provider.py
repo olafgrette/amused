@@ -137,7 +137,7 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             sock = Path(tmp) / "control.sock"
-            async with serve_local(sock, dict, provider_uids={os.getuid()}, on_provider=connect):
+            async with serve_local(sock, dict, provider_grants={os.getuid(): {"p4"}}, on_provider=connect):
                 proc = await asyncio.create_subprocess_exec(
                     self.provider, sock, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
                 try:
