@@ -1,8 +1,11 @@
-"""Own one SDK pairing and publish the shell runner as its only command."""
+"""Own one SDK pairing and publish the shell runner and local provider commands."""
 
 import asyncio
+from collections.abc import Mapping
+from dataclasses import replace
 import fcntl
 import getpass
+import json
 import logging
 import multiprocessing
 import os
@@ -13,21 +16,27 @@ import stat
 import sys
 import tempfile
 import time
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, suppress
 from importlib.metadata import version
 from pathlib import Path
 
 from musegadget import config, error_report, identity, muse_api, pair as sdk_pair, tls
+from musegadget.commands import DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS, TIMEOUT_GRACE_MS
 from musegadget.executor import COMMAND_SPECS
-from musegadget.link_client import Outcome
-from musegadget.service import Service, TOKEN_REFRESH_AGE_S, TOKEN_RETRY_S
+from musegadget.link_client import MAX_CONTROL_MESSAGE_BYTES, REGISTER_ID_BYTES, Outcome, encode_message
+from musegadget.service import HEALTHY_SESSION_S, Service, TOKEN_REFRESH_AGE_S, TOKEN_RETRY_S
 
-from .broker import serve_local
+from .broker import RpcError, serve_local
+from .grants import read_provider_grants
 from .operator_api import OperatorAPI, operator_uid
+from .providers import ProviderRegistry
 from .runner import RunnerClient
 
 
 DEFAULT_STATE = Path("/var/lib/amused")
+DEFAULT_PROVIDER_CONFIG = Path("/etc/amused/providers.json")
+GRANT_LOOKUP_TIMEOUT_S = 10
+CATALOG_COALESCE_S = 1.0
 POLL_SECONDS = 1
 STATE_RETRY_SECONDS = 5
 REJECTED_SDK_TOKEN = 65
@@ -194,28 +203,106 @@ def pair(directory):
         print("Pairing committed. Run amused status to check registration.")
 
 
+def _advertised_provider_specs(commands):
+    # An explicit provider timeout bounds local execution. As for SDK drop-ins,
+    # Muse's advertised wait includes time to return the result.
+    specs = {}
+    for name, spec in commands.items():
+        if "timeout_ms" in spec:
+            spec = {**spec, "timeout_ms": spec["timeout_ms"] + TIMEOUT_GRACE_MS}
+        specs[name] = spec
+    return specs
+
+
+def _command_specs(provider_commands):
+    return {**_advertised_provider_specs(provider_commands), "system.run": COMMAND_SPECS["system.run"]}
+
+
+class _SessionCatalog(Mapping):
+    """Recheck this session's ACK even after a call waits for the provider's writer."""
+
+    def __init__(self, shell, session):
+        self.shell = shell
+        self.session = session
+        self.loop = asyncio.get_running_loop()
+
+    def commands(self):
+        if (self.shell.session is self.session and self.session.registered.is_set()
+                and not self.session._closed):
+            # The pinned SDK retains the DeviceDescription it encoded on the wire.
+            return self.session._device.commands
+        return {}
+
+    def __getitem__(self, name):
+        spec = self.commands()[name]
+        if name != "system.run" and "timeout_ms" in spec:
+            return {**spec, "timeout_ms": spec["timeout_ms"] - TIMEOUT_GRACE_MS}
+        return spec
+
+    def __iter__(self):
+        return iter(self.commands())
+
+    def __len__(self):
+        return len(self.commands())
+
+
 class ShellCommands:
     """Limited executor supplied to Service. SDK callbacks run in worker threads."""
 
-    def __init__(self):
+    def __init__(self, providers=None):
+        self.providers = providers if providers is not None else ProviderRegistry()
         self.session = None
+        self.catalog = None
         self.runner = RunnerClient()
+        self.last_accepted = {}
+        self.rejected = {}
+        self.recovering = False
 
     def specs(self, **metadata):
-        return {"system.run": COMMAND_SPECS["system.run"]}
+        local = _command_specs(self.providers.commands())
+        if self.recovering:
+            local = {name: spec for name, spec in local.items()
+                     if name == "system.run" or self.last_accepted.get(name) == spec}
+        return {name: spec for name, spec in local.items() if self.rejected.get(name) != spec}
+
+    def reject_registration(self, advertised):
+        candidates = {name: spec for name, spec in advertised.items() if name != "system.run"}
+        if not candidates:
+            return False
+        # The NACK identifies the whole registration. Withhold its changes, and
+        # restore the accepted subset first even if providers are already changing.
+        changed = {name: spec for name, spec in candidates.items() if self.last_accepted.get(name) != spec}
+        withheld = changed or candidates
+        local = _command_specs(self.providers.commands())
+        self.rejected = {name: spec for name, spec in self.rejected.items() if local.get(name) == spec}
+        self.rejected.update(withheld)
+        self.recovering = True
+        LOG.warning("Muse rejected link.register, withholding %d provider definitions", len(withheld))
+        return True
 
     def run(self, name, params, timeout_ms):
-        if name != "system.run":
-            return {"ok": False, "error": "unsupported command"}
+        started = time.monotonic()
         session = self.session
         if session is None or not session.registered.is_set():
-            return {"ok": False, "error": "gadget is not registered"}
-        return self.runner.invoke(params, timeout_ms)
+            return {"ok": False, "error": "unavailable: gadget is not registered"}
+        if name == "system.run":
+            return self.runner.invoke(params, timeout_ms)
+        catalog = self.catalog
+        spec = catalog.get(name) if catalog is not None and catalog.session is session else None
+        if spec is None:
+            return {"ok": False, "error": "unavailable: command is not registered"}
+        if timeout_ms is None:
+            timeout_ms = spec.get("timeout_ms", DEFAULT_TIMEOUT_MS)
+        if type(timeout_ms) is not int or timeout_ms <= 0:
+            return {"ok": False, "error": "unavailable: invalid provider deadline"}
+        deadline = started + min(timeout_ms, spec.get("timeout_ms", MAX_TIMEOUT_MS)) / 1000
+        call = self.providers.invoke(name, params, deadline, catalog)
+        return asyncio.run_coroutine_threadsafe(call, catalog.loop).result()
 
 
 class ShellService(Service):
-    def __init__(self, ident, token):
-        self.shell = ShellCommands()
+    def __init__(self, ident, token, providers=None):
+        self.shell = ShellCommands(providers)
         super().__init__(identity=ident, executor=self.shell, sdk_token=token,
                          model_id="amused", model_name="AMuseD", guide=None)
         self.backing_off = False
@@ -267,10 +354,56 @@ class ShellService(Service):
         if stop.is_set():
             return Outcome.STOPPED
         self.shell.session = session
+        self.shell.catalog = _SessionCatalog(self.shell, session)
+        link = asyncio.create_task(session.run(stop))
+        publish = asyncio.create_task(self._republish(session))
         try:
-            return await session.run(stop)
+            done, _ = await asyncio.wait((link, publish), return_when=asyncio.FIRST_COMPLETED)
+            if link not in done:
+                publish.result()
+            outcome = await link
+            # Only the SDK's response to this link.register request sets
+            # _registration_error. An HTTP 401/403 keeps the SDK auth backoff.
+            if (outcome is Outcome.FORBIDDEN and session._registration_error is not None
+                    and self.shell.reject_registration(session._device.commands)):
+                return Outcome.CLOSED
+            if session.registered_at is not None:
+                self.shell.last_accepted = session._device.commands
+                self.shell.recovering = False
+            return outcome
         finally:
             self.shell.session = None
+            self.shell.catalog = None
+            publish.cancel()
+            link.cancel()
+            await asyncio.gather(publish, link, return_exceptions=True)
+
+    async def _republish(self, session):
+        await session.registered.wait()
+        self.shell.last_accepted = session._device.commands
+        self.shell.recovering = False
+        changed = self.shell.providers.changed
+        while self.shell.catalog:
+            changed.clear()
+            if session._device.commands == self.shell.specs():
+                await changed.wait()
+                continue
+            # Bound the batch from its first change. The SDK measures session
+            # health from registration, so only close a healthy session.
+            now = time.monotonic()
+            registered_at = session.registered_at if session.registered_at is not None else now
+            due = max(now + CATALOG_COALESCE_S, registered_at + HEALTHY_SESSION_S)
+            await asyncio.sleep(due - now)
+            # A repeated registration ACK resets the SDK's registered_at clock.
+            if session.registered_at is not None and time.monotonic() - session.registered_at < HEALTHY_SESSION_S:
+                continue
+            if self.shell.catalog and session._device.commands != self.shell.specs():
+                # Let the SDK reader return its actual outcome (including unpair)
+                # and terminate streams and outstanding requests through run().
+                LOG.info("reconnecting to publish changed provider commands")
+                self.shell.session = None
+                await session._ws.close()
+                return
 
     async def _sleep(self, seconds):
         # The pinned SDK reaches this hook after a failed connection or
@@ -289,7 +422,7 @@ class ShellService(Service):
             return "error"
         session = self.shell.session
         if session is not None:
-            if session.registered.is_set():
+            if self.shell.catalog:
                 return "registered"
             if session.registered_at is not None:
                 return "disconnected"
@@ -305,10 +438,40 @@ class Host:
         self.node_id = None
         self.identity = None
         self.problem = None
+        self.providers = ProviderRegistry()
+        self._validate_before_identity = self.providers.validate_registration
+        self.providers.validate_registration = self._validate_registration
+        self.on_identity_available = None
+        self._pending_identity = False
+
+    def _validate_registration(self, commands):
+        if self.service is None and self.identity is None:
+            # Commissioning can still own the state lock. Reserve the registry's
+            # metadata allowance until we can read the actual identity.
+            try:
+                return self._validate_before_identity(_advertised_provider_specs(commands))
+            except ValueError as exc:
+                self._pending_identity = True
+                raise RpcError(-32602, str(exc), {"kind": "pending_identity"}) from exc
+        service = self.service or ShellService(self.identity, None)
+        device = replace(service.describe(), commands=_command_specs(commands))
+        message = device.register_message("0" * REGISTER_ID_BYTES)
+        if len(encode_message(message)) > MAX_CONTROL_MESSAGE_BYTES:
+            raise ValueError("link.register exceeds the VM's control message budget")
 
     def status(self):
         state = self.service.connection_state() if self.service else self.state
         result = {"state": state, "node_id": self.node_id, "registered": state == "registered"}
+        catalog = self.service.shell.catalog if self.service else None
+        local = _command_specs(self.providers.commands())
+        acknowledged = catalog.commands() if catalog is not None else {}
+        result["catalog"] = {"local": sorted(local), "acknowledged": sorted(acknowledged),
+                             "synchronized": state == "registered" and acknowledged == local}
+        if self.service:
+            withheld = sorted(name for name, spec in self.service.shell.rejected.items()
+                              if local.get(name) == spec)
+            if withheld:
+                result["catalog"]["rejected"] = {"reason": "Muse rejected link.register", "commands": withheld}
         problem = self.service.persistence_error if self.service else self.problem
         if problem:
             result["detail"] = problem
@@ -329,11 +492,14 @@ class Host:
         ident = _saved_identity(directory, saved) or identity.load_or_create(directory)
         self.identity = ident
         self.node_id = ident.node_id
+        if self._pending_identity and self.on_identity_available:
+            self._pending_identity = False
+            self.on_identity_available()
         if saved is None:
             self.state = "unpaired"
             return
         token = _read_token(directory) if _private_file(directory / config.SDK_TOKEN_FILE) else None
-        self.service = ShellService(ident, token)
+        self.service = ShellService(ident, token, self.providers)
         try:
             await self.service.run()
         finally:
@@ -361,6 +527,108 @@ class Host:
                 pass
 
 
+def _provider_grants(directory):
+    override = os.environ.get("AMUSED_PROVIDER_CONFIG")
+    if override is None:
+        if directory != DEFAULT_STATE:
+            return {}
+        path = DEFAULT_PROVIDER_CONFIG
+    else:
+        path = Path(override)
+        if not path.is_absolute():
+            raise ValueError("AMUSED_PROVIDER_CONFIG must be an absolute path")
+    return read_provider_grants(path)
+
+
+def _resolver_main(kind, directory):
+    # Run NSS in a fresh interpreter. A blocked libc lookup cannot be cancelled
+    # in a thread, and a fork-only child would inherit the service lock.
+    # Give an orphaned lookup a deadline even if its supervisor dies.
+    signal.signal(signal.SIGALRM, signal.SIG_DFL)
+    signal.alarm(GRANT_LOOKUP_TIMEOUT_S + 1)
+    try:
+        if kind == "operator":
+            value = operator_uid() if directory == DEFAULT_STATE else operator_uid(None)
+        else:
+            value = {uid: sorted(names) for uid, names in _provider_grants(directory).items()}
+    except (OSError, ValueError) as exc:
+        raise SystemExit(str(exc)[:512]) from None
+    print(json.dumps(value, separators=(",", ":")))
+
+
+async def _resolve_grants(kind, directory, stopped):
+    empty = None if kind == "operator" else {}
+    if stopped.is_set():
+        return empty
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable, "-P", "-m", "amused.host", kind, str(directory), close_fds=True,
+            stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        # The trusted helper emits only grants from the bounded configuration or
+        # a diagnostic. Keep draining its pipes through cancellation and reaping.
+        reply = asyncio.create_task(proc.communicate())
+        stop = asyncio.create_task(stopped.wait())
+        try:
+            done, _ = await asyncio.wait((reply, stop), timeout=GRANT_LOOKUP_TIMEOUT_S,
+                                         return_when=asyncio.FIRST_COMPLETED)
+            if stop in done:
+                return empty
+            if reply not in done:
+                raise TimeoutError("account lookup timed out")
+            out, err = reply.result()
+            if proc.returncode:
+                reason = err[-512:].decode("utf-8", errors="replace").strip()
+                raise ValueError(reason or f"account lookup exited with status {proc.returncode}")
+            result = json.loads(out)
+            if kind == "operator":
+                return result
+            return {int(uid): frozenset(names) for uid, names in result.items()}
+        finally:
+            if proc.returncode is None:
+                with suppress(ProcessLookupError):
+                    proc.kill()
+            stop.cancel()
+            await asyncio.gather(stop, reply, return_exceptions=True)
+            await proc.wait()
+    except (OSError, ValueError) as exc:
+        LOG.error("%s access disabled: %s", kind, exc)
+        return empty
+
+
+async def _run_with_reloads(host, directory, requested, apply_grants, initial):
+    async def reload_grants():
+        current = initial
+        while True:
+            await requested.wait()
+            if host.stopped.is_set():
+                return
+            requested.clear()
+            grants = await _resolve_grants("provider", directory, host.stopped)
+            if host.stopped.is_set():
+                return
+            if requested.is_set():
+                # Each completed read can revoke a UID or namespace. Only a
+                # current read can expand either grant during a series of HUPs.
+                grants = {uid: names & grants[uid] for uid, names in current.items() if uid in grants}
+                if grants == current:
+                    continue
+            apply_grants(grants)
+            current = grants
+
+    main = asyncio.create_task(host.run())
+    reload = asyncio.create_task(reload_grants())
+    try:
+        done, _ = await asyncio.wait((main, reload), return_when=asyncio.FIRST_COMPLETED)
+        if reload in done:
+            reload.result()
+        await main
+    finally:
+        # Let the service finish saving rotated credentials before releasing its lock.
+        host.stop()
+        requested.set()
+        await asyncio.gather(main, reload, return_exceptions=True)
+
+
 async def serve(directory, socket_path, *, report_crashes=False):
     host = Host(directory)
     # Protect this state even if another invocation specifies a different socket.
@@ -371,18 +639,34 @@ async def serve(directory, socket_path, *, report_crashes=False):
         signals = (signal.SIGTERM, signal.SIGINT)
         for signum in signals:
             loop.add_signal_handler(signum, host.stop)
+        reload_requested = asyncio.Event()
+        loop.add_signal_handler(signal.SIGHUP, reload_requested.set)
         try:
-            try:
-                operator = operator_uid() if directory == DEFAULT_STATE else operator_uid(None)
-            except (ValueError, OSError) as exc:
-                LOG.error("operator access disabled: %s", exc)
-                operator = None
-            api = OperatorAPI(host) if operator is not None else None
+            operator = await _resolve_grants("operator", directory, host.stopped)
+            if host.stopped.is_set():
+                return
+            # The first provider grant can arrive on SIGHUP. The broker checks
+            # the separate operator UID before granting any outbound operations.
+            api = OperatorAPI(host)
+            host.on_identity_available = api.retry_descriptions
+            reload_requested.clear()
+            initial = await _resolve_grants("provider", directory, host.stopped)
+            if host.stopped.is_set():
+                return
+            if reload_requested.is_set():
+                initial = {}
             async with serve_local(socket_path, host.status, api=api, operator_uid=operator,
-                                   on_provider=api.inspect_provider if api else None):
+                                   provider_grants=initial,
+                                   on_provider=api.inspect_provider) as apply_grants:
                 report = error_report.watch_run(version("amused"), directory) if report_crashes else nullcontext()
                 with report:
-                    await host.run()
+                    await _run_with_reloads(host, directory, reload_requested, apply_grants, initial)
         finally:
-            for signum in signals:
+            for signum in (*signals, signal.SIGHUP):
                 loop.remove_signal_handler(signum)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 3 or sys.argv[1] not in ("operator", "provider"):
+        raise SystemExit("expected a grant kind and state directory")
+    _resolver_main(sys.argv[1], Path(sys.argv[2]))

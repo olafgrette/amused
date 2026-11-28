@@ -100,8 +100,8 @@ def unwrap_ack(record):
     return inner if isinstance(inner, dict) else {}
 
 
-def evaluate(records, nonce, session):
-    """Return (ok, reason, ack); the reason never contains the nonce."""
+def validate_turn(records, nonce, session):
+    """Check the side-chat ACK and reply records before validating their content."""
     if any(not isinstance(record, dict) for record in records):
         return False, "invalid_record", {}
     receipts = [r for r in records if r.get("type") == "ack"]
@@ -128,9 +128,14 @@ def evaluate(records, nonce, session):
         return False, "reply_missing", ack
     if len(records) != 2 or not reply.get("message_ids"):
         return False, "invalid_reply_sequence", ack
-    if not verify_reply(reply.get("reply"), nonce):
-        return False, "reply_without_nonce", ack
     return True, "ok", ack
+
+
+def evaluate(records, nonce, session):
+    ok, reason, ack = validate_turn(records, nonce, session)
+    if ok and not verify_reply(records[1].get("reply"), nonce):
+        return False, "reply_without_nonce", ack
+    return ok, reason, ack
 
 
 def check_records(records, nonce, session=None):

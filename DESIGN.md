@@ -26,6 +26,10 @@ Host configuration maps Unix principals to allowed command namespaces and outbou
 
 For P3, `/etc/amused/operator` names the single trusted login account. Core resolves it to a UID on startup, grants it an ACL on the control socket, and advertises the operator operations to that peer. This grant includes main chat, side chats, permitted VM endpoints, media and local provider testing. Ordinary status access continues through the socket's existing owner and group. Changing or removing the operator setting takes effect on daemon restart and closes existing client connections. `AMUSED_OPERATOR_USER` provides the same setting for a development host.
 
+P4 takes provider namespace grants from `/etc/amused/providers.json`. Each account may publish commands under its configured first-segment names. A provider account can call `status.get`. Additional operator rights still come from the operator configuration. SIGHUP reloads namespace grants and withdraws routes that lost authorization. [Provider configuration](README.md#publish-provider-commands)
+
+Grant reads are serialized. If another SIGHUP arrives during a read, core applies any removals from that read and waits for the latest read to finish before granting additional access. Account lookups run in a separate process with a ten-second deadline. On timeout, core disables the affected grants. On shutdown, core stops and reaps the resolver before releasing the service lock.
+
 The upstream invocation handler receives a command name, arguments, and timeout. The SDK retains the upstream invocation ID and supplies no authenticated originating chat. Every Muse context permitted to invoke this gadget gets the same shell authority at the host. A side-chat ID selects a conversation for sends and subscriptions. [SDK invocation handler][invoke] · [Chat operations][chat]
 
 ## Local protocol and Rust SDK
@@ -40,7 +44,7 @@ The private JSON-RPC design uses bounded, length-prefixed control frames on one 
 
 | Direction | Operation | Contract |
 | --- | --- | --- |
-| Client → core | `hello` | Request integer `version` and a `client` or `provider` role. The reply includes the accepted version and role, plus `grants.operations`, an array of operation names. An empty array grants no operations. The broker checks these grants on dispatch. |
+| Client → core | `hello` | Request integer `version` and a `client` or `provider` role. The reply gives the accepted version, role and `grants.operations`. For providers, `grants.namespaces` lists their command namespaces at handshake. An absent or empty namespace list grants no publication rights at handshake. Core checks the current grants on dispatch. |
 | Core → provider | `provider.describe` | Return the complete current command set with descriptions, required and optional parameters, and optional deadlines. An empty set is valid. |
 | Provider → core | `provider.commands_changed` | Invalidate the previous description. Core requests a fresh one from the same connection. |
 | Core → provider | `provider.invoke` | The request params contain three required fields. `command` names the command, `args` is its JSON object of arguments, and `timeout_ms` is the remaining positive local time budget in milliseconds at dispatch. Return a bounded result or error. |
@@ -77,9 +81,15 @@ Core starts with `system.run` and can register before any optional provider star
 1. On an authorized connection, assign a fresh connection ID and request the full description. Validate namespace ownership, schema, duplicate names, and the complete encoded registration against the SDK’s 256 KiB limit. An invalid description leaves that provider unavailable until it supplies a valid one. Report the reason and keep unrelated routes available. Discard replies from superseded connections. [SDK registration limit][registration]
 2. On disconnect, withdrawal, or grant removal, stop accepting affected commands immediately. Batch catalog changes over a bounded interval. Compare the actual command descriptions before reconnecting to Muse. An identical restart within that interval can resume service without interrupting chat subscriptions. Frequent short upstream sessions incur SDK reconnect backoff. [SDK reconnect loop][reconnect]
 3. Admit an invocation only when the command is in the acknowledged catalog, its live provider implements a compatible contract, and its grant still applies. At admission, bind the call to one connection. A late result belongs only to that connection and request.
-4. A command name has stable meaning. Give incompatible behavior a new name. A worker queued in the SDK during a restart can first enter AMuseD after a compatible replacement connects. The public `Service` hooks cannot identify its original registration. AMuseD’s routing guarantee therefore starts when its handler admits the call. [Session construction][session] · [SDK invocation handler][invoke]
+4. A command name has stable meaning. Give incompatible behavior a new name. The SDK callback omits the originating chat and invocation ID. AMuseD checks the active session's acknowledged definition when it admits a call and again before writing to the provider. A callback still queued in the SDK can first arrive after a compatible replacement connects. [Session construction][session] · [SDK invocation handler][invoke]
 
 If core knows dispatch never started, it can report `unavailable`. Once a request may have reached its provider, a disconnect or timeout can mean `outcome_unknown`. The provider may already have changed the host. Core never automatically replays that invocation onto another connection. Closing a socket does not establish cancellation.
+
+The first valid claimant owns a command until withdrawal, disconnect, or revocation. Core sends `provider.description_rejected` with a reason when it rejects a description. That peer can keep using its other grants and signal `provider.commands_changed` to try again. The broker rechecks route ownership, the registered schema, and the deadline under the socket writer lock before sending an invocation.
+
+`amused status` lists local command names and names acknowledged by the current session. Its `catalog.synchronized` flag compares the full definitions, including changed arguments under an existing name. Publication batches changes for one second and waits until the session has been registered for the SDK's 30-second healthy-session interval before reconnecting. An equivalent final description keeps the session open. Discovery and withdrawal continue during this wait. [SDK reconnect loop][reconnect]
+
+An explicit rejection of `link.register` applies to the entire catalog. Core retries with `system.run` and the unchanged provider definitions from the last accepted catalog. If Muse also rejects that set, core falls back to the shell alone. Status lists the withheld definitions under `catalog.rejected.commands`. Changing a withheld definition makes it eligible for publication again. Authentication and transport failures keep their SDK recovery behavior.
 
 ## Pairing and recovery
 
@@ -135,11 +145,9 @@ Bounded chunks in JSON-RPC would keep control and file data on one socket and av
 | Decision | Proposed default |
 | --- | --- |
 | Local wire compatibility | The initial local exchange uses `hello` with integer `version: 1` and a `client` or `provider` role. Core returns the accepted version, role, and grants. An unsupported version gets JSON-RPC error `-32002`. Appendix D defines the frame and pipe association. Operation-specific errors and transfer completion are part of the phases that introduce those operations. |
-| Host grants | Use explicit UID-to-namespace and UID-to-operation grants. Settle configuration syntax, reload behavior, the rights of plain clients, and which chats each granted principal may subscribe to. |
-| Overlapping command claims | Keep the current owner until it withdraws, disconnects, or loses its grant. Reject a conflicting registration without changing the catalog. The second connection may still use its granted client operations and can register again after the owner releases the commands. |
+| Host grants | A later provider that needs outbound chat or file operations may need finer-grained grants than the P3 operator setting. Specify the operations and destinations at that phase. |
 | SDK coverage | Define the first named operations and which low-level VM requests a host can grant. Chat clients need structured side-chat lookup, subscription readiness and interruption, upstream registration status, and the message and thread identifiers supplied by the SDK. |
 | Transfer limits | Set host defaults for concurrent opens, byte limits, control write deadlines, and transfer deadlines. Appendix D specifies what happens when a limit is reached. |
-| Catalog publication | Choose coalescing and retry timings that bound stale advertisements without repeated reconnects. Expose local readiness and upstream acknowledgement separately in `amused status`. Verify how to pace planned catalog changes under the SDK's short-session backoff. |
 
 ## Appendix C. Provider integration reviews
 
@@ -318,6 +326,8 @@ The first operator milestone is a phone chat running `id -u` on a paired host af
 ### Sequencing
 
 **P3 acceptance, 2026-11-27.** The installed wheel had SHA-256 prefix `27d5552f41c9`. The upgraded service registered with the existing gadget identity. The installed CLI opened a fresh UUID side chat. Muse returned the value of a private temporary file whose path was supplied in the prompt, passing the built-in shell challenge. Muse also acknowledged a 123-byte PNG with text. A separate VM upload and download returned the original 123 bytes with a matching SHA-256. Muse identified the blue and orange checkerboard and exported a newly generated image to a relative VM path. The installed CLI downloaded the 1,574,949-byte PNG from that path. Its SHA-256 matched the digest Muse reported.
+
+**P4 acceptance, 2026-11-27.** The installed wheel had SHA-256 prefix `40da3547ea01`. Muse acknowledged the Rust provider’s `p4.probe` command. One fresh side-chat request invoked it exactly once. The correlated reply matched both the challenge and the provider’s independently generated 128-bit receipt. A later read of that same chat confirmed the stored reply was valid JSON with exactly those two unique fields. After the provider exited and the temporary namespace grant was removed, the daemon registered again under the same gadget identity. A fresh provider handshake returned no namespaces, and the synchronized catalog contained only `system.run`.
 
 **Order.** P4 uses the installed operator CLI to test live provider publication. After P4, the provider file work in P6 can run alongside P5. Headless commissioning in P7 depends only on P1.
 

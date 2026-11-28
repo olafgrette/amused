@@ -67,11 +67,17 @@ def _peer_number(rid):
 class Peer:
     """The sole socket reader resolves replies independently of provider handlers."""
 
-    def __init__(self, sock, status, can_provide, *, operations=SUPPORTED_OPERATIONS, api=None):
+    def __init__(self, sock, status, can_provide, *, operations=SUPPORTED_OPERATIONS, api=None,
+                 uid=None, namespaces=frozenset()):
         self.socket = sock
         self.status = status
         self.can_provide = can_provide
         self.api = api
+        self.uid = uid
+        self.namespaces = namespaces
+        self.description_revision = 0
+        self.description_changed = asyncio.Event()
+        self.description_changed.set()
         supported = api.operations if api else SUPPORTED_OPERATIONS
         self.operations = supported.intersection(operations)
         self.role = None
@@ -158,23 +164,31 @@ class Peer:
         finally:
             self.awaiting_reply.discard(rid)
 
-    async def call(self, method, params, *, timeout=IO_TIMEOUT):
+    async def call(self, method, params, *, timeout=IO_TIMEOUT, before_send=None):
+        """Run before_send synchronously under the writer lock, before encoding or sending."""
         if self.role != "provider":
             raise WireError("peer did not register as a provider")
         async with asyncio.timeout(timeout):
             # Assign IDs under the writer lock so sequence and wire order agree.
             async with self.write_lock:
+                if self.closed:
+                    raise RpcError(-32004, "provider disconnected", {"kind": "unavailable"})
                 if len(self.pending) >= MAX_PENDING_CALLS:
                     raise RpcError(-32000, "too many unanswered calls", {"kind": "busy"})
+                if before_send is not None:
+                    before_send()
                 self.core_number += 1
                 rid = f"c{self.core_number}"
                 waiter = asyncio.get_running_loop().create_future()
                 self.pending[rid] = waiter
                 try:
                     await send_frame_async(self.socket, _request(rid, method, params))
-                except WireError:
+                except WireError as exc:
                     # Encoding rejected our request before writing any bytes.
                     self.pending.pop(rid, None)
+                    if before_send is not None:
+                        raise RpcError(-32602, "unavailable: invalid provider request",
+                                       {"kind": "unavailable"}) from exc
                     raise
                 except BaseException:
                     self.pending.pop(rid, None)
@@ -189,6 +203,8 @@ class Peer:
         if fd is not None:
             os.close(fd)
             raise WireError("unexpected descriptor on broker input")
+        if self.closed:
+            raise EOFError("local peer revoked")
         rid = message.get("id")
         if "method" not in message:
             waiter = self.pending.pop(rid, None) if isinstance(rid, str) else None
@@ -217,6 +233,8 @@ class Peer:
                 raise WireError("notification params must be an object")
             if self.transfers and message["method"] in ("transfer.cancel", "transfer.source_done"):
                 self.transfers.control(message["method"], message.get("params", {}))
+            if self.role == "provider" and message["method"] == "provider.commands_changed":
+                self.withdraw_commands()
             return
         number = _peer_number(rid)
         if number <= self.peer_number:
@@ -257,7 +275,10 @@ class Peer:
             if role == "provider" and not self.can_provide:
                 raise RpcError(-32003, "provider role denied")
             self.role = role
-            return {"version": 1, "role": role, "grants": {"operations": sorted(self.operations)}}
+            grants = {"operations": sorted(self.operations)}
+            if role == "provider" and self.namespaces:
+                grants["namespaces"] = sorted(self.namespaces)
+            return {"version": 1, "role": role, "grants": grants}
         if method not in SUPPORTED_OPERATIONS:
             raise RpcError(-32601, "unknown method")
         if method not in self.operations:
@@ -266,18 +287,34 @@ class Peer:
             raise RpcError(-32602, "status.get expects empty params")
         return self.status()
 
+    def request_description(self):
+        """Fence older replies before scheduling the next provider.describe."""
+        self.description_revision += 1
+        self.description_changed.set()
+
+    def withdraw_commands(self):
+        providers = getattr(self.api, "providers", None)
+        if self.role == "provider" and providers is not None:
+            providers.withdraw(self)
+            self.request_description()
+
     def disconnected(self):
+        if self.closed:
+            return
         self.closed = True
+        self.withdraw_commands()
         for future in self.pending.values():
             if not future.done():
                 future.cancel()
 
+    def close(self):
+        self.disconnected()
+        with contextlib.suppress(OSError):
+            self.socket.shutdown(socket.SHUT_RDWR)
 
-async def _handle(sock, uid, status, provider_uids, on_provider, api=None, operator_uid=None):
-    with sock:
-        operator = api is not None and uid == operator_uid
-        peer = Peer(sock, status, operator or uid in provider_uids and on_provider is not None,
-                    operations=api.operations if operator else SUPPORTED_OPERATIONS, api=api)
+
+async def _handle(peer, on_provider):
+    with peer.socket as sock:
         service = None
         try:
             async with asyncio.timeout(IO_TIMEOUT):
@@ -288,21 +325,17 @@ async def _handle(sock, uid, status, provider_uids, on_provider, api=None, opera
                     try:
                         await on_provider(peer)
                     finally:
-                        sock.shutdown(socket.SHUT_RDWR)
+                        with contextlib.suppress(OSError):
+                            sock.shutdown(socket.SHUT_RDWR)
                 service = asyncio.create_task(run_provider())
             while True:
                 # The handshake and individual frames have deadlines. A
                 # negotiated connection can remain idle between requests.
                 await peer.read_one()
         except (OSError, EOFError, WireError, TimeoutError) as exc:
-            if isinstance(exc, WireError):
-                # A callback can catch its error and run before service cleanup.
-                sock.shutdown(socket.SHUT_RDWR)
             LOG.debug("local peer closed (%s)", type(exc).__name__)
         finally:
-            peer.disconnected()
-            with contextlib.suppress(OSError):
-                sock.shutdown(socket.SHUT_RDWR)
+            peer.close()
             tasks = list(peer.tasks)
             for task in tasks:
                 task.cancel()
@@ -324,7 +357,7 @@ async def _handle(sock, uid, status, provider_uids, on_provider, api=None, opera
 
 
 @contextlib.contextmanager
-def _listener(path, operator_uid=None):
+def _listener(path):
     # Hold the lock through cleanup. A second daemon must not unlink a live socket.
     lock = os.open(str(path) + ".lock", os.O_CREAT | os.O_NOFOLLOW | os.O_RDWR, 0o600)
     try:
@@ -345,12 +378,6 @@ def _listener(path, operator_uid=None):
             sock.bind(str(path))
             try:
                 path.chmod(0o660)
-                if operator_uid is not None and operator_uid != os.geteuid():
-                    try:
-                        subprocess.run(["setfacl", "-m", f"u:{operator_uid}:rw", "--", path],
-                                       check=True, timeout=5)
-                    except (OSError, subprocess.SubprocessError) as exc:
-                        LOG.error("could not grant operator socket access: %s", exc)
                 sock.listen()
                 sock.setblocking(False)
                 yield sock
@@ -360,18 +387,124 @@ def _listener(path, operator_uid=None):
         os.close(lock)
 
 
+def _peer_uid(sock):
+    _, uid, _ = struct.unpack("iII", sock.getsockopt(
+        socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("iII")))
+    return uid
+
+
+async def _set_acl(path, option, entries):
+    command = ["setfacl", option, entries, "--", path]
+    process = await asyncio.create_subprocess_exec(*command)
+    try:
+        async with asyncio.timeout(5):
+            if await process.wait():
+                raise subprocess.CalledProcessError(process.returncode, command)
+    finally:
+        # Reap the child before releasing the listener lock. It must never
+        # change an ACL on a replacement daemon's socket.
+        if process.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                process.kill()
+            await process.wait()
+
+
+class _SocketACL:
+    def __init__(self, path):
+        self.path = path
+        self.installed = {}
+        self.wanted = None
+        self.task = None
+
+    def replace(self, wanted, group):
+        self.wanted = wanted
+        if self.task is None or self.task.done():
+            self.task = group.create_task(self.reconcile())
+        # A caller may stop waiting. The socket owner still owes the update.
+        return asyncio.shield(self.task)
+
+    async def reconcile(self):
+        while self.wanted is not None:
+            wanted, self.wanted = self.wanted, None
+            confirmed = {uid for uid, granted in self.installed.items() if granted}
+            for option, uids in (("-x", self.installed.keys() - wanted), ("-m", wanted - confirmed)):
+                if not uids:
+                    continue
+                suffix = ":rw" if option == "-m" else ""
+                entries = ",".join(f"u:{uid}{suffix}" for uid in sorted(uids))
+                try:
+                    await _set_acl(self.path, option, entries)
+                except (OSError, subprocess.SubprocessError) as exc:
+                    # The filesystem may have changed even after a timeout.
+                    self.installed.update(dict.fromkeys(uids, False))
+                    action = "grant" if option == "-m" else "remove"
+                    LOG.error("could not %s local socket ACL entries: %s", action, exc)
+                else:
+                    if option == "-m":
+                        self.installed.update(dict.fromkeys(uids, True))
+                    else:
+                        for uid in uids:
+                            del self.installed[uid]
+                if self.wanted is not None:
+                    break  # Plan the next batch from the most recent grants.
+
+
 @contextlib.asynccontextmanager
 async def serve_local(path, status_callback, *, provider_uids=(), on_provider=None,
-                      api=None, operator_uid=None):
-    """Serve status to peers admitted by the socket ACL. Provider access is opt-in."""
+                      api=None, operator_uid=None, provider_grants=None):
+    """Yield a synchronous grant replacer. Await its return value to wait for socket ACLs."""
     path = Path(path)
-    clients = set()
-    with _listener(path, operator_uid) as listener:
-        status_only = set()
+    clients = {}
+    grants = {}
+    acl = _SocketACL(path)
+    providers = getattr(api, "providers", None)
+    if on_provider is None and providers is not None:
+        on_provider = api.inspect_provider
+    with _listener(path) as listener:
+
+        def replace_grants(replacement):
+            nonlocal grants
+            grants = {uid: frozenset(namespaces) for uid, namespaces in replacement.items()}
+            for peer in clients.values():
+                if peer.closed:
+                    continue
+                peer.can_provide = can_provide(peer.uid)
+                if peer.role == "provider" and not peer.can_provide:
+                    peer.namespaces = frozenset()
+                    peer.close()
+                else:
+                    namespaces = grants.get(peer.uid, frozenset())
+                    if namespaces != peer.namespaces:
+                        peer.namespaces = namespaces
+                        if peer.role == "provider" and providers is not None:
+                            providers.retain_authorized(peer)
+                            peer.request_description()
+            # Apply application revocation before touching filesystem permissions.
+            wanted = (grants.keys() | {operator_uid}) - {None, os.geteuid()}
+            return acl.replace(wanted, group)
+
+        def can_provide(uid):
+            return ((api is not None and uid == operator_uid)
+                    or (on_provider is not None and (uid in grants or uid in provider_uids)))
+
+        def at_capacity(uid):
+            if len(clients) >= MAX_CONNECTIONS:
+                return True
+            if uid == operator_uid:
+                return False
+            # Reserve half the slots for provider-eligible and operator UIDs.
+            # Only the operator can take the last quarter when configured.
+            if operator_uid is not None:
+                nonoperators = sum(peer.uid != operator_uid for peer in clients.values())
+                if nonoperators >= MAX_CONNECTIONS * 3 // 4:
+                    return True
+            if not can_provide(uid) and (on_provider is not None or operator_uid is not None):
+                ordinary = sum(not peer.can_provide and peer.uid != operator_uid for peer in clients.values())
+                return ordinary >= MAX_CONNECTIONS // 2
+            return False
 
         def finished(task):
-            clients.discard(task)
-            status_only.discard(task)
+            clients.pop(task).socket.close()
             if not task.cancelled() and task.exception() is not None:
                 LOG.error("local peer handler failed (%s)", type(task.exception()).__name__)
 
@@ -382,31 +515,34 @@ async def serve_local(path, status_callback, *, provider_uids=(), on_provider=No
                 except OSError as exc:
                     await asyncio.sleep(accept_retry_delay(exc))
                     continue
-                # Keep operator capacity available when status peers stay idle.
                 try:
-                    _, uid, _ = struct.unpack("iII", sock.getsockopt(
-                        socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("iII")))
+                    uid = _peer_uid(sock)
                 except OSError:
                     sock.close()
                     continue
-                limited = operator_uid is not None and uid != operator_uid
-                if len(clients) >= MAX_CONNECTIONS or (limited and len(status_only) >= MAX_CONNECTIONS // 2):
+                if at_capacity(uid):
                     sock.close()
                     continue
-                task = asyncio.create_task(_handle(sock, uid, status_callback, provider_uids, on_provider,
-                                                   api, operator_uid))
-                clients.add(task)
-                if limited:
-                    status_only.add(task)
+                operator = api is not None and uid == operator_uid
+                peer = Peer(sock, status_callback, can_provide(uid), api=api, uid=uid,
+                            namespaces=grants.get(uid, frozenset()),
+                            operations=api.operations if operator else SUPPORTED_OPERATIONS)
+                task = asyncio.create_task(_handle(peer, on_provider))
+                clients[task] = peer
                 task.add_done_callback(finished)
 
         try:
             async with asyncio.TaskGroup() as group:
                 pump = group.create_task(accept())
                 try:
-                    yield
+                    # Once the context enters, initial grants have been applied
+                    # and their filesystem ACLs have been attempted.
+                    await replace_grants(provider_grants or {})
+                    yield replace_grants
                 finally:
                     pump.cancel()
+                    if acl.task is not None:
+                        acl.task.cancel()
         finally:
             for task in clients:
                 task.cancel()

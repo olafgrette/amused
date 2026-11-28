@@ -1,6 +1,6 @@
 # AMuseD
 
-AMuseD exposes a Linux host to Muse through one Gadget SDK pairing. The Python service owns the pairing state. A socket-activated process runs `system.run` as the configured login account. The operator uses `amused rpc` for raw JSON-RPC and `amused sdk` for named terminal commands. The Rust SDK and test provider exercise duplex calls and pipe handoffs against a local broker fixture. [Design and milestones](DESIGN.md#appendix-e-implementation-phases)
+AMuseD exposes a Linux host to Muse through one Gadget SDK pairing. The Python service owns the pairing state and routes commands to connected providers. A socket-activated process runs `system.run` as the configured login account. The operator uses `amused rpc` for raw JSON-RPC and `amused sdk` for named terminal commands. [Design and milestones](DESIGN.md#appendix-e-implementation-phases)
 
 ## Develop and test
 
@@ -52,7 +52,37 @@ The offline acceptance harness runs the same CLI against a local broker and a si
 uv run --locked python tests/acceptance/p3_turn.py --fake-model --node-id fixture
 ```
 
-The system administrator grants one login account operator access by placing its exact account name in `/etc/amused/operator` and restarting the daemon. The broker grants that UID access to the Unix socket with `setfacl` and checks the UID reported by the kernel. The grant covers main chat, side chats, and enabled media and VM operations for the gadget. Processes under that login share it. Other accounts admitted by the socket's existing group permissions can query status. Provider catalogs for live Muse commands enter in P4.
+The system administrator grants one login account operator access by placing its exact account name in `/etc/amused/operator` and restarting the daemon. The broker grants that UID access to the Unix socket with `setfacl` and checks the UID reported by the kernel. The grant covers main chat, side chats, and enabled media and VM operations for the gadget. Processes under that login share it. Other accounts admitted by the socket's existing group permissions can query status.
+
+The daemon resolves the operator account at startup. If the journal reports `operator access disabled: account lookup timed out`, restore account lookup and run `sudo systemctl restart amused.service` to grant operator access. SIGHUP reloads provider namespaces only.
+
+## Publish provider commands
+
+Configure command namespaces in `/etc/amused/providers.json`. The following example allows processes running as the Unix account `example` to publish commands under `p4.`, including `p4.probe`. The SDK reserves the `system`, `file`, `device`, and `link` namespaces. The account must exist and the daemon must be able to read the file. Keep it owned by root and writable only by root.
+
+```json
+{"providers":{"example":["p4"]}}
+```
+
+Replace the file atomically, then reload provider grants. On an existing P3 installation, install the P4 service unit once with `sudo install -m 0644 systemd/amused.service /etc/systemd/system/` and run `sudo systemctl daemon-reload` to enable the reload command. For a foreground development daemon, set `AMUSED_PROVIDER_CONFIG` to the file's absolute path and send SIGHUP to its running PID. The provider grant gives the account access to the socket and `status.get`. The separate operator grant controls access to Muse chat, files and media.
+
+```sh
+sudo systemctl reload amused.service
+amused status
+```
+
+Start the provider under the configured account. Core requests its complete description. `catalog.local` in the status response lists the local commands. Wait for the command in `catalog.acknowledged` and for `catalog.synchronized` to be true before asking Muse to use the current definition. A provider signals a change with `Client::commands_changed()`. When a provider exits or loses its grant, core withdraws its routes immediately. Publishing a changed command set reconnects the gadget and can interrupt active chat subscriptions.
+
+If Muse rejects a registration, inspect `catalog.rejected.commands`. Muse reports rejection for the whole catalog. The broker registers a reduced catalog so the shell can recover. A withheld definition becomes eligible again when the provider changes it or the daemon restarts. A daemon using a separate state directory starts with no provider grants unless you set `AMUSED_PROVIDER_CONFIG`.
+
+To run the P4 live acceptance check, grant the test account the `p4` namespace. Use the P3 operator login to run the harness. It starts the Rust witness, waits for publication, sends one fresh side-chat turn, and compares Muse's answer with the provider's recorded request and random receipt. It stops the witness and waits for withdrawal.
+
+```sh
+cargo build --locked --manifest-path ../amused-sdk-rs/Cargo.toml --example p4_provider
+node_id="$(/opt/amused/bin/amused sdk identity | python -c 'import json, sys; print(json.load(sys.stdin)["node_id"])')"
+python tests/acceptance/p4_provider.py --live --node-id "$node_id" \
+    --cli /opt/amused/bin/amused --provider ../amused-sdk-rs/target/debug/examples/p4_provider
+```
 
 ### Upgrade a paired host and verify the installed package
 

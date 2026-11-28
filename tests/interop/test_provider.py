@@ -7,9 +7,15 @@ import socket
 import struct
 import subprocess
 import tempfile
+import time
 import unittest
+from unittest.mock import patch
 
+from musegadget import config, identity, muse_api, tls
+from musegadget.link_client import LinkSession, Outcome
 from amused.broker import RpcError, serve_local
+from amused.host import Host
+from amused.operator_api import OperatorAPI
 from amused.wire import recv_frame_async, send_frame_async
 
 
@@ -42,6 +48,65 @@ class RustProviderTests(unittest.IsolatedAsyncioTestCase):
                 await proc.wait()
         self.addAsyncCleanup(stop)
         return proc
+
+    async def test_sdk_registration_and_invoke_reach_the_live_rust_provider(self):
+        """Only the upstream network is replaced. Exercise the pinned SDK callback thread."""
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.dict(os.environ, {config.STATE_DIR_ENV: str(root),
+                                                  config.SDK_TOKEN_ENV: ""}))
+        ident = identity.load_or_create(root)
+        config.save_json(config.PAIRING_FILE, {"node_id": ident.node_id, "access_token": "fixture",
+                         "refresh_token": "fixture", "access_token_saved_at": int(time.time())})
+        host = Host(root)
+        api = OperatorAPI(host)
+        sessions = asyncio.Queue()
+        results = asyncio.Queue()
+
+        async def run_link(session, stop):
+            sessions.put_nowait(session)
+            await stop.wait()
+            return Outcome.STOPPED
+
+        async def capture(session, message):
+            results.put_nowait(message)
+
+        self.enterContext(patch.object(LinkSession, "run", run_link))
+        self.enterContext(patch.object(LinkSession, "send", capture))
+        self.enterContext(patch.object(LinkSession, "_read_muse_name"))
+        self.enterContext(patch.object(tls, "client_context"))
+        vm = {"vm_id": "test", "vm_name": "test", "vm_auth_token": "fixture", "is_default": True}
+        self.enterContext(patch.object(muse_api, "fetch_vms_with_status", return_value=([vm], 200)))
+        path = root / "control.sock"
+        async with asyncio.timeout(10), serve_local(
+            path, host.status, api=api, on_provider=api.inspect_provider,
+            provider_grants={os.getuid(): frozenset({"test"})},
+        ):
+            await self.launch(path, "rpc")
+            while "test.echo" not in host.status()["catalog"]["local"]:
+                await asyncio.sleep(0.01)
+            task = asyncio.create_task(host.run())
+            try:
+                session = await sessions.get()
+                sent = session._device.register_message("registration")
+                self.assertIn("test.echo", sent["params"]["commands_v2"])
+                invoke = {"method": "link.invoke", "id": "before", "command": "test.echo",
+                          "params": {"marker": "trace"}, "timeout_ms": 5000}
+                session._handle(invoke)
+                self.assertFalse((await results.get())["ok"])
+                session._register_id = sent["id"]
+                session._handle({"id": sent["id"], "ok": True})
+                while "test.echo" not in host.status()["catalog"]["acknowledged"]:
+                    await asyncio.sleep(0.01)
+                session._handle({**invoke, "id": "after"})
+                result = await results.get()
+                self.assertEqual((result["method"], result["id"], result["ok"]),
+                                 ("link.result", "after", True))
+                self.assertEqual(result["payload"]["marker"], "trace")
+                self.assertIn("test.echo", result["payload"]["status"]["catalog"]["acknowledged"])
+                self.assertLessEqual(result["payload"]["timeout_ms"], 5000)
+            finally:
+                host.stop()
+                await task
 
     async def test_rust_provider_uses_broker_during_invoke(self):
         before = len(os.listdir("/proc/self/fd"))

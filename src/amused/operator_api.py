@@ -5,9 +5,10 @@ import logging
 import os
 from pathlib import Path
 import pwd
-import stat
 
 from .broker import RpcError, SUPPORTED_OPERATIONS
+from .grants import read_config
+from .wire import WireError
 
 
 LOG = logging.getLogger(__name__)
@@ -17,18 +18,10 @@ def operator_uid(path=Path("/etc/amused/operator")):
     """Read the login account granted access to this gadget's SDK operations."""
     name = os.environ.get("AMUSED_OPERATOR_USER")
     if name is None:
-        if path is None:
+        account = read_config(path, 256, "operator")
+        if account is None:
             return None
-        try:
-            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        except FileNotFoundError:
-            return None
-        with os.fdopen(fd, encoding="utf-8") as config:
-            info = os.fstat(fd)
-            if (not stat.S_ISREG(info.st_mode) or info.st_mode & 0o022
-                    or info.st_uid not in (0, os.geteuid()) or info.st_size > 256):
-                raise ValueError("unsafe AMuseD operator configuration")
-            name = config.read(256).strip()
+        name = account.strip()
     if not name:
         raise ValueError("empty AMuseD operator account")
     try:
@@ -45,6 +38,8 @@ class OperatorAPI:
         from . import chat, extras, transfers
 
         self.host = host
+        self.providers = getattr(host, "providers", None)
+        self._pending_identity = set()
         self.chat = chat
         self.extras = extras
         self.transfers = transfers
@@ -92,10 +87,63 @@ class OperatorAPI:
                 raise RpcError(-32601, "unknown operation")
             await peer.reply(rid, result)
 
+    def retry_descriptions(self):
+        """Retry live descriptions that needed the exact device registration budget."""
+        for peer in self._pending_identity:
+            if not peer.closed:
+                peer.request_description()
+        self._pending_identity.clear()
+
     async def inspect_provider(self, peer):
+        if self.providers is None:
+            try:
+                await peer.call("provider.describe", {})
+            except (RpcError, TimeoutError) as exc:
+                LOG.debug("provider.describe failed (%s)", type(exc).__name__)
+            except (OSError, EOFError, WireError):
+                return
+            await asyncio.Future()
+
+        async def inspect():
+            while not peer.closed:
+                await peer.description_changed.wait()
+                if not peer.description_changed.is_set():
+                    continue  # The other inspector took this revision.
+                peer.description_changed.clear()
+                revision = peer.description_revision
+                self._pending_identity.discard(peer)
+                try:
+                    description = await peer.call("provider.describe", {})
+                except TimeoutError:
+                    reason = "provider.describe timed out"
+                except RpcError as exc:
+                    reason = str(exc) or "provider.describe failed"
+                except (OSError, EOFError, WireError):
+                    peer.close()
+                    return
+                else:
+                    if peer.closed or revision != peer.description_revision:
+                        continue
+                    try:
+                        self.providers.replace(peer, description)
+                    except RpcError as exc:
+                        if exc.data == {"kind": "pending_identity"}:
+                            self._pending_identity.add(peer)
+                        reason = str(exc) or "description rejected"
+                    else:
+                        continue
+                if revision == peer.description_revision and not peer.closed:
+                    try:
+                        await peer.notify("provider.description_rejected", {"reason": reason[:512]})
+                    except (OSError, EOFError, WireError):
+                        peer.close()
+                        return
+
+        # One superseded call may still be in flight when a fresh revision
+        # is requested. Further changes coalesce until either slot is free.
         try:
-            await peer.call("provider.describe", {})
-        except (RpcError, TimeoutError) as exc:
-            LOG.debug("provider.describe failed (%s)", type(exc).__name__)
-        # Operator grants remain valid until disconnect, even without a description.
-        await asyncio.Future()
+            async with asyncio.TaskGroup() as group:
+                group.create_task(inspect())
+                group.create_task(inspect())
+        finally:
+            self._pending_identity.discard(peer)

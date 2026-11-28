@@ -31,7 +31,7 @@ SDK_OPERATIONS = [
             "amused sdk describe", ["device.describe"], "tests/test_operator.py"),
     binding("Service.run_command, LinkSession.run_command, provider.describe, provider.invoke",
             "amused rpc stream --role provider", ["provider role"], "tests/interop/test_provider.py",
-            requires="A local callback peer. Live Muse routing to provider commands is P4."),
+            requires="A provider connection. Live publication also requires a command namespace grant."),
     binding("LinkSession.send_chat, acknowledgement, RequestRejected",
             "amused sdk chat send", ["chat.send_text"], "tests/test_chat.py"),
     binding("LinkSession.open_side_chat, SideChat", "amused sdk chat lookup",

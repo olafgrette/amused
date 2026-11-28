@@ -23,6 +23,14 @@ def fd_count():
 
 
 class FrameTests(unittest.TestCase):
+    def test_rejects_duplicate_command_names_before_decoding_description(self):
+        body = b'{"jsonrpc":"2.0","id":"c1","result":{"commands":{"p4.probe":{},"p4.probe":{}}}}'
+        tx, rx = socket.socketpair()
+        with tx, rx:
+            tx.sendall(struct.pack(">I", len(body)) + body)
+            with self.assertRaises(WireError):
+                recv_frame(rx)
+
     def test_reverse_order_and_cloexec(self):
         start = fd_count()
         tx, rx = socket.socketpair()

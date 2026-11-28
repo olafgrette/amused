@@ -6,6 +6,7 @@ After=network.target
 User=amused
 Group=amused
 ExecStart=/opt/amused/bin/amused serve
+ExecReload=/bin/kill -HUP $MAINPID
 StateDirectory=amused
 StateDirectoryMode=0700
 RuntimeDirectory=amused
@@ -16,6 +17,8 @@ ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
 Restart=on-failure
+# A HUP before the Python interpreter installs its handler ends the process.
+RestartForceExitStatus=SIGHUP
 RestartSec=3
 
 [Install]

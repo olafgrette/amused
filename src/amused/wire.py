@@ -25,6 +25,13 @@ def _reject_constant(token):
     raise WireError(f"invalid JSON constant {token}")
 
 
+def _unique_object(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise WireError("duplicate JSON key")
+    return obj
+
+
 def _encode(message):
     if not isinstance(message, dict):
         raise WireError("expected an object")
@@ -107,7 +114,8 @@ class _Reader:
         except EOFError as exc:
             raise WireError("truncated control frame") from exc
         try:
-            message = json.loads(self.body.decode("utf-8"), parse_constant=_reject_constant)
+            message = json.loads(self.body.decode("utf-8"), parse_constant=_reject_constant,
+                                 object_pairs_hook=_unique_object)
         except (ValueError, RecursionError) as exc:
             raise WireError("invalid JSON frame") from exc
         if not isinstance(message, dict):
