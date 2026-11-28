@@ -1,8 +1,12 @@
-# AMuseD
+# AMuseD - A Muse Daemon
 
-AMuseD connects a Linux host to Muse through one Gadget SDK pairing. The daemon owns the pairing and routes commands to local providers over a Unix socket. Operators can send chat messages and transfer files with the `amused` CLI. A socket-activated process runs `system.run` with the configured login account's permissions.
+AMuseD lets Muse use tools on your Linux machine and lets local programs talk to Muse. Pair the machine once through the Muse phone app. From a chat on your phone, ask Muse how much space is free on the machine's root filesystem. Muse can run `df -h /` through the built-in shell and tell you the result. Shell commands run as the Linux login account you select.
 
-Start with the [pairing host installation](#install-on-a-pairing-host) or [headless pairing over SSH](#pair-a-headless-host-from-a-laptop). Provider authors can inspect the [local wire protocol](DESIGN.md#wire-contract).
+The daemon holds the [Gadget SDK](https://github.com/facebookincubator/muse-gadget-sdk) pairing credentials. A local program with operator access can use that pairing to send an image to a Muse chat or download a file from the Muse VM. To give Muse a new command, run a *provider*, a local program that describes the command and handles it when Muse calls.
+
+- **Set up a host.** [Install and pair on Linux](#install-on-a-pairing-host) or [pair a headless host over SSH](#pair-a-headless-host-from-a-laptop).
+- **Use Muse from a terminal.** [Send a message and wait for the reply](#operator-cli).
+- **Connect your own tools.** [Grant a command namespace](#publish-provider-commands) and [build a Rust provider](https://github.com/olafgrette/amused-sdk-rs#build-a-provider). For other languages, see the [local wire protocol](DESIGN.md#wire-contract).
 
 ## Develop and test
 
