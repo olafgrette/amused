@@ -127,6 +127,11 @@ class Peer:
                     if isinstance(exc, asyncio.CancelledError):
                         raise
                     raise PeerWriteError("control writer interrupted") from exc
+        except TimeoutError as exc:
+            # Even before byte zero, losing a required reply or terminal frame
+            # leaves the other peer waiting on an otherwise healthy connection.
+            self.close()
+            raise PeerWriteError("control writer deadline expired") from exc
         finally:
             if fd is not None:
                 os.close(fd)

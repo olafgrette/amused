@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from amused.broker import Peer, RpcError, read_status, serve_local
+from amused.broker import Peer, PeerWriteError, RpcError, read_status, serve_local
 from amused.wire import WireError, recv_frame_async, send_frame_async
 
 
@@ -15,6 +15,20 @@ HELLO = {"version": 1, "role": "client", "grants": {"operations": ["status.get"]
 
 
 class BrokerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_control_deadline_before_frame_write_disconnects_peer(self):
+        local, remote = socket.socketpair()
+        with local, remote, patch("amused.broker.IO_TIMEOUT", 0.02):
+            local.setblocking(False)
+            remote.setblocking(False)
+            peer = Peer(local, lambda: {}, False)
+            async with peer.write_lock:
+                with self.assertRaises(PeerWriteError):
+                    await peer.notify("transfer.ended", {"transfer": "p2", "status": "cancelled",
+                                                         "reason": "cancelled by peer"})
+            self.assertTrue(peer.closed)
+            async with asyncio.timeout(1):
+                self.assertEqual(await asyncio.get_running_loop().sock_recv(remote, 1), b"")
+
     @asynccontextmanager
     async def status_client(self):
         loop = asyncio.get_running_loop()
