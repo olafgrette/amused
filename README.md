@@ -181,3 +181,7 @@ Back up the target's private state directory as a unit. Its commissioning histor
 If Muse rejects the SDK token during pairing, run `amused pair` with a replacement. The command preserves an existing pairing. If `amused status` reports a credential write error after rotation, restore write access or free disk space while the daemon is running. It holds the new credentials in memory and retries the save under the pairing lock. A forced kill or power loss during that interval can require pairing again.
 
 The runner admits up to four commands. A `busy` response means the command did not start. An admitted command continues under its own deadline if the broker restarts. A caller that loses the reply gets `outcome_unknown` when the upstream session is still available. Check the effect before repeating a command with side effects.
+
+## AI disclosure
+
+I built this project with Orca and used GPT, Claude, Mistral, Muse, and Gemini to help write, test, and review the code.
