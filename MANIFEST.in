@@ -1,2 +1,2 @@
-include DESIGN.md uv.lock
+include DESIGN.md PROVIDER_DEV.md uv.lock
 recursive-include tests *.py

@@ -26,7 +26,7 @@ amused-shell-runner = "amused.runner:main"
 where = ["src"]
 
 [tool.setuptools.data-files]
-"share/amused" = ["README.md", "DESIGN.md"]
+"share/amused" = ["README.md", "DESIGN.md", "PROVIDER_DEV.md"]
 "share/amused/systemd" = [
     "systemd/*.service",
     "systemd/*.socket",

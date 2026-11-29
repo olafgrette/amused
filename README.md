@@ -8,7 +8,7 @@ The daemon holds the pairing credentials. Its built-in shell runs commands as th
 
 - **Set up a host.** [Install and pair on Linux](#install-on-a-pairing-host) or [pair a headless host over SSH](#pair-a-headless-host-from-a-laptop).
 - **Use Muse from a terminal.** [Send a message and wait for the reply](#operator-cli).
-- **Connect your own tools.** [Grant a command namespace](#publish-provider-commands) and [build a Rust provider](https://github.com/olafgrette/amused-sdk-rs#build-a-provider). For other languages, see the [local wire protocol](DESIGN.md#wire-contract).
+- **Connect your own tools.** [Design a provider](PROVIDER_DEV.md), [grant a command namespace](#publish-provider-commands), and [build a Rust provider](https://github.com/olafgrette/amused-sdk-rs#build-a-provider). For other languages, see the [local wire protocol](DESIGN.md#wire-contract).
 
 ## Develop and test
 
