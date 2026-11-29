@@ -1,8 +1,10 @@
 # AMuseD - A Muse Daemon
 
-AMuseD lets Muse use tools on your Linux machine and lets local programs talk to Muse. Pair the machine once through the Muse phone app. From a chat on your phone, ask Muse how much space is free on the machine's root filesystem. Muse can run `df -h /` through the built-in shell and tell you the result. Shell commands run as the Linux login account you select.
+AMuseD is a harness-native alternative to giving Muse access to your Linux machine through an SSH tunnel. Pair the machine once in the Muse phone app. The daemon uses the [Gadget SDK](https://github.com/facebookincubator/muse-gadget-sdk) to register the host's tools so Muse can call them directly.
 
-The daemon holds the [Gadget SDK](https://github.com/facebookincubator/muse-gadget-sdk) pairing credentials. A local program with operator access can use that pairing to send an image to a Muse chat or download a file from the Muse VM. To give Muse a new command, run a *provider*, a local program that describes the command and handles it when Muse calls.
+A local program with operator access can start a Muse turn on any event it can observe, without waiting for Muse to poll the host over SSH. A desktop shortcut could send a screenshot and ask, “What does this error mean?” A wildlife camera's capture script could send a frame to a Muse side chat when it detects motion and ask which animal is in the picture. By subscribing to that chat, the script could use Muse's reply to label the photo.
+
+The daemon holds the pairing credentials. Its built-in shell runs commands as the Linux login account you select. Local programs with operator access can download files from the Muse VM. To give Muse a new command, run a *provider*, a local program that describes the command and handles it when Muse calls.
 
 - **Set up a host.** [Install and pair on Linux](#install-on-a-pairing-host) or [pair a headless host over SSH](#pair-a-headless-host-from-a-laptop).
 - **Use Muse from a terminal.** [Send a message and wait for the reply](#operator-cli).
@@ -184,4 +186,4 @@ The runner admits up to four commands. A `busy` response means the command did n
 
 ## AI disclosure
 
-I built this project with Orca and used GPT, Claude, Mistral, Muse, and Gemini to help write, test, and review the code.
+I built this project with [Orca](https://github.com/stablyai/orca) and used GPT, Claude, Mistral, Muse, and Gemini to help write, test, and review the code.
