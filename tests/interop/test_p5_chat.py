@@ -1,4 +1,4 @@
-"""Rust chat over a private broker socket. Only the remote Muse is simulated.
+"""Rust and CLI chat over a private broker socket. Only the remote Muse is simulated.
 
 VM discovery returns a fixture. An in-memory WebSocket replaces the TLS
 connection and its trust-store check. The pinned SDK performs its Noise
@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -31,6 +32,8 @@ from amused.operator_api import OperatorAPI
 
 ROOT = Path(__file__).resolve().parents[2]
 SESSION = "p5-side"
+MAIN = "p5-main"
+KINDS = ("rust", "cli")
 SUBSCRIBE = "/chat/subscribe"
 SEND = "/chat/stream"
 
@@ -116,12 +119,247 @@ class FakeMuse:
                        reply_to_message_id=parent)
         return len(recipients)
 
-    def ack(self, stream, message_id):
+    def ack(self, stream, message_id, *, session=SESSION, thread=True):
         self.respond(stream, 200, {"result": {"message_id": message_id,
-                                              "session_id": SESSION, "is_thread": True}})
+                                              "session_id": session, "is_thread": thread}})
 
 
-class RustChatTests(unittest.IsolatedAsyncioTestCase):
+async def spawn(test, *command, env=None):
+    """Start a consumer process that the test kills if it is still running."""
+    # A full 64 KiB snapshot plus its JSON fields exceeds the default line limit.
+    proc = await asyncio.create_subprocess_exec(
+        *command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, limit=1 << 20)
+
+    async def stop():
+        if proc.returncode is None:
+            proc.kill()
+            await proc.communicate()
+
+    test.addAsyncCleanup(stop)
+    return proc
+
+
+class StreamOutput:
+    """NDJSON from one ``--stream`` consumer, with each message's text rebuilt."""
+
+    def __init__(self, test, proc):
+        self.test = test
+        self.proc = proc
+        self.texts, self.states, self.bound, self.revs = {}, {}, {}, {}
+
+    async def next(self):
+        line = await self.proc.stdout.readline()
+        if not line:
+            stderr = await self.proc.stderr.read()
+            raise AssertionError(f"consumer ended without a result: {stderr.decode()}")
+        record = json.loads(line)
+        if record["type"] == "update":
+            mid = record["message_id"]
+            self.test.assertGreater(record["rev"], self.revs.get(mid, 0))
+            self.revs[mid] = record["rev"]
+            if "append" in record:
+                self.test.assertIn(mid, self.texts, "append before the first text")
+                self.texts[mid] += record["append"]
+            else:
+                self.texts[mid] = record["text"]
+            self.states[mid] = record["state"]
+            self.bound[mid] = record["bound"]
+        return record
+
+    async def until(self, predicate):
+        while True:
+            record = await self.next()
+            if predicate(record):
+                return record
+
+    async def ack(self, message_id):
+        record = await self.next()
+        self.test.assertEqual((record["type"], record["ack"]["message_id"]), ("ack", message_id))
+
+    async def result(self):
+        record = await self.until(lambda r: r["type"] in ("reply", "error"))
+        # Exactly one result ends the output.
+        self.test.assertEqual(await self.proc.stdout.read(), b"")
+        await self.proc.wait()
+        return record
+
+
+
+class StreamScenarios:
+    """``--stream`` turns. Each scenario runs once per consumer (``KINDS``).
+
+    Both consumers print the same update lines, so one parser rebuilds the
+    text. Assertions use properties, not update counts: the Rust view can
+    skip intermediate revisions.
+    """
+
+    async def paused_fragment_on_a_new_side_chat(self, kind):
+        async with asyncio.timeout(15):
+            out, _, post = await self.stream_turn(kind, "pause", exists=False)
+            self.link.ack(post, "U-new")
+            await out.ack("U-new")
+            stream = await self.subscribe()
+            self.link.event(stream, "delta.message_start", message_id="A1")
+            self.link.event(stream, "delta.text_append", message_id="A1",
+                            parent_message_id="A1", text="Hel")
+            # The producer holds the rest until the consumer shows the fragment.
+            await out.until(lambda _: out.texts.get("A1") == "Hel")
+            self.link.event(stream, "delta.text_append", message_id="A1",
+                            parent_message_id="A1", text="lo")
+            self.link.event(stream, "delta.message_done", message_id="A1")
+            self.link.event(stream, "message.assistant", message_id="A1",
+                            display_text="Hello there.", reply_to_message_id="U-new")
+            self.link.event(stream, "task.status", status="completed", reply_to_message_id="U-new")
+            self.assertEqual(await out.result(),
+                             {"type": "reply", "reply": "Hello there.", "message_ids": ["A1"]})
+            self.assertEqual(out.texts, {"A1": "Hello there."})
+            self.assertEqual((out.states["A1"], out.bound["A1"]), ("final", True))
+            self.assertEqual(out.proc.returncode, 0)
+            self.assertEqual([p["message"] for p in self.link.posts], ["pause"])
+
+    async def main_chat_keeps_only_its_own_reply(self, kind):
+        async with asyncio.timeout(15):
+            out = await self.launch_stream(kind, "main turn", session=None)
+            stream = await self.subscribe(session=None)
+            post = await self.request(SEND, "main turn", session=None)
+
+            def event(name, **payload):
+                self.link.event(stream, name, session=MAIN, **payload)
+            # Before the ACK: another sender's turn, then the start of ours.
+            event("message.user", message_id="U-other")
+            event("delta.message_start", message_id="A-other")
+            event("delta.text_append", message_id="A-other", parent_message_id="A-other",
+                  text="theirs")
+            event("message.user", message_id="U-main")
+            event("delta.message_start", message_id="A1")
+            event("delta.text_append", message_id="A1", parent_message_id="A1", text="Hel")
+            await self.broker_sent(lambda method, params: method == "chat.event"
+                                   and params["event"]["payload"].get("text") == "Hel")
+            self.link.ack(post, "U-main", session=MAIN, thread=False)
+            await out.ack("U-main")
+            await out.until(lambda _: out.texts.get("A1") == "Hel")
+            # A third sender's turn interleaves with ours.
+            event("message.user", message_id="U-third")
+            event("delta.message_start", message_id="A-third")
+            event("delta.text_append", message_id="A-third", parent_message_id="A-third",
+                  text="third")
+            event("message.assistant", message_id="A-linked", display_text="for third",
+                  reply_to_message_id="U-third")
+            event("delta.text_append", message_id="A1", parent_message_id="A1", text="lo")
+            event("delta.message_done", message_id="A1")
+            event("message.assistant", message_id="A1", display_text="Hello there.",
+                  reply_to_message_id="U-main")
+            event("task.status", status="completed", reply_to_message_id="U-main")
+            self.assertEqual(await out.result(),
+                             {"type": "reply", "reply": "Hello there.", "message_ids": ["A1"]})
+            self.assertEqual(out.texts, {"A1": "Hello there."})
+            self.assertTrue(out.bound["A1"])
+            self.assertEqual([p["message"] for p in self.link.posts], ["main turn"])
+
+    async def main_chat_retracts_a_contradicted_reply(self, kind):
+        async with asyncio.timeout(15):
+            out = await self.launch_stream(kind, "contested", session=None)
+            stream = await self.subscribe(session=None)
+            self.link.ack(await self.request(SEND, "contested", session=None), "U-main",
+                          session=MAIN, thread=False)
+            await out.ack("U-main")
+            self.link.event(stream, "message.user", session=MAIN, message_id="U-main")
+            self.link.event(stream, "delta.message_start", session=MAIN, message_id="A2")
+            self.link.event(stream, "delta.text_append", session=MAIN, message_id="A2",
+                            parent_message_id="A2", text="theirs")
+            await out.until(lambda _: out.texts.get("A2") == "theirs")
+            # Order alone attributed the reply; its saved row names another message.
+            self.assertFalse(out.bound["A2"])
+            self.link.event(stream, "message.assistant", session=MAIN, message_id="A2",
+                            display_text="theirs", reply_to_message_id="U-other")
+            result = await out.result()
+            self.assertEqual((result["error"], result["message_id"]), ("attribution_conflict", "A2"))
+            self.assertEqual((out.states["A2"], out.texts["A2"]), ("retracted", ""))
+            self.assertEqual(out.proc.returncode, 1)
+            self.assertEqual([p["message"] for p in self.link.posts], ["contested"])
+
+    async def interruption_after_the_ack(self, kind):
+        async with asyncio.timeout(15):
+            out, stream, post = await self.stream_turn(kind, "in flight", exists=True)
+            self.link.ack(post, "U-existing")
+            await out.ack("U-existing")
+            self.link.event(stream, "message.user", message_id="U-existing")
+            self.link.event(stream, "delta.message_start", message_id="A1")
+            self.link.event(stream, "delta.text_append", message_id="A1",
+                            parent_message_id="A1", text="part")
+            await out.until(lambda _: out.texts.get("A1") == "part")
+            await self.launch("provider", SESSION)
+            replacement = await self.registration({"system.run", "p5.send"})
+            result = await out.result()
+            self.assertEqual((result["error"], result["reason"]), ("terminated", "error"))
+            self.assertEqual(out.texts, {"A1": "part"})
+            self.assertEqual(out.proc.returncode, 1)
+            self.assertEqual([p["message"] for p in self.link.posts + replacement.posts],
+                             ["in flight"])
+
+    async def overflow_before_the_ack(self, kind):
+        async with asyncio.timeout(15):
+            out, stream, post = await self.stream_turn(kind, "busy", exists=True)
+            for index in range(128):
+                self.link.event(stream, "agent.status", index=index, activity_code="working")
+            await self.broker_sent(lambda method, params: method == "chat.unsubscribe" or (
+                method == "chat.event" and params["event"]["payload"].get("index") == 127))
+            self.link.ack(post, "U-existing")
+            # The acknowledgement survives the overflow.
+            await out.ack("U-existing")
+            result = await out.result()
+            self.assertEqual((result["error"], result["reason"]), ("terminated", "slow_consumer"))
+            self.assertEqual(out.proc.returncode, 1)
+            self.assertEqual([p["message"] for p in self.link.posts], ["busy"])
+
+    async def gap_text_waits_for_full_text(self, kind):
+        async with asyncio.timeout(15):
+            out, _, post = await self.stream_turn(kind, "gap", exists=False)
+            self.link.ack(post, "U-new")
+            await out.ack("U-new")
+            # The start and first fragment fell before the subscription opened.
+            stream = await self.subscribe()
+            self.link.event(stream, "delta.text_append", message_id="A1",
+                            parent_message_id="A1", text="lo.")
+            await out.until(lambda _: out.states.get("A1") == "withheld")
+            self.assertEqual(out.texts["A1"], "")
+            self.link.event(stream, "message.assistant", message_id="A1", display_text="Hello.",
+                            reply_to_message_id="U-new")
+            self.link.event(stream, "task.status", status="completed", reply_to_message_id="U-new")
+            self.assertEqual(await out.result(),
+                             {"type": "reply", "reply": "Hello.", "message_ids": ["A1"]})
+            self.assertEqual(out.states["A1"], "final")
+            self.assertEqual([p["message"] for p in self.link.posts], ["gap"])
+
+    async def gap_text_without_full_text_is_incomplete(self, kind):
+        async with asyncio.timeout(15):
+            out, _, post = await self.stream_turn(kind, "tail", exists=False)
+            self.link.ack(post, "U-new")
+            await out.ack("U-new")
+            stream = await self.subscribe()
+            self.link.event(stream, "delta.text_append", message_id="A1",
+                            parent_message_id="A1", text="lo.")
+            self.link.event(stream, "delta.message_done", message_id="A1")
+            self.link.event(stream, "task.status", status="completed", reply_to_message_id="U-new")
+            self.assertEqual((await out.result())["error"], "incomplete")
+            self.assertEqual(out.texts, {"A1": ""})
+            self.assertEqual(out.proc.returncode, 1)
+            self.assertEqual([p["message"] for p in self.link.posts], ["tail"])
+
+    async def reply_lost_in_the_gap_times_out_with_the_gap_flag(self, kind):
+        async with asyncio.timeout(15):
+            out, _, post = await self.stream_turn(kind, "lost", exists=False, timeout_ms=1500)
+            self.link.ack(post, "U-new")
+            self.assertEqual(self.link.publish_reply(SESSION, "U-new", "A-lost", "lost"), 0)
+            await out.ack("U-new")
+            await self.subscribe()
+            result = await out.result()
+            self.assertEqual((result["error"], result.get("gap")), ("timeout", True))
+            self.assertEqual(out.texts, {})
+            self.assertEqual([p["message"] for p in self.link.posts], ["lost"])
+
+
+class RustChatTests(StreamScenarios, unittest.IsolatedAsyncioTestCase):
     @classmethod
     def setUpClass(cls):
         crate = Path(os.environ.get("AMUSED_SDK_RS_DIR", ROOT.parent / "amused-sdk-rs")).resolve()
@@ -204,22 +442,17 @@ class RustChatTests(unittest.IsolatedAsyncioTestCase):
             return link
 
     async def launch(self, *args):
-        proc = await asyncio.create_subprocess_exec(
-            self.example, self.socket, *args, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        # test_p6_files borrows this method, so it calls a module function.
+        return await spawn(self, self.example, self.socket, *args)
 
-        async def stop():
-            if proc.returncode is None:
-                proc.kill()
-                await proc.communicate()
-
-        self.addAsyncCleanup(stop)
-        return proc
-
-    async def request(self, path, text=None):
+    async def request(self, path, text=None, *, session=SESSION):
         frame = await self.link.requests.get()
         self.assertEqual((frame.kind, frame.value.verb, frame.value.path), ("request", "POST", path))
         body = json.loads(frame.value.body)
-        self.assertEqual(body["session_id"], SESSION)
+        if session is None:
+            self.assertNotIn("session_id", body)
+        else:
+            self.assertEqual(body["session_id"], session)
         if path == SEND:
             self.assertEqual(body["device_id"], self.host.node_id)
             self.assertEqual(body["output_modality"], "text")
@@ -234,11 +467,38 @@ class RustChatTests(unittest.IsolatedAsyncioTestCase):
         self.link.respond(lookup, 200 if exists else 404, end=not exists)
         return proc
 
-    async def subscribe(self):
-        stream = await self.request(SUBSCRIBE)
-        self.link.subscriptions[stream] = SESSION
+    async def subscribe(self, *, session=SESSION):
+        stream = await self.request(SUBSCRIBE, session=session)
+        self.link.subscriptions[stream] = session
         self.link.respond(stream, 200, end=False)
         return stream
+
+    async def launch_stream(self, kind, text, *, session=SESSION, timeout_ms=5000):
+        """Start one ``--stream`` turn in the Rust example or the operator CLI."""
+        if kind == "rust":
+            proc = await self.launch("stream", session or "--main", text, str(timeout_ms))
+        else:
+            dest = ["--session", session] if session else ["--main"]
+            proc = await spawn(
+                self, sys.executable, "-m", "amused.cli", "sdk", "chat", "send", *dest,
+                "--text", text, "--stream", "--timeout", str(timeout_ms / 1000),
+                env={**os.environ, "AMUSED_SOCKET": str(self.socket)})
+        return StreamOutput(self, proc)
+
+    async def stream_turn(self, kind, text, *, exists, timeout_ms=5000):
+        """A ``--stream`` turn on the side chat, up to its send request."""
+        out = await self.launch_stream(kind, text, timeout_ms=timeout_ms)
+        lookup = await self.request(SUBSCRIBE)
+        self.link.respond(lookup, 200 if exists else 404, end=not exists)
+        stream = await self.subscribe() if exists else None
+        return out, stream, await self.request(SEND, text)
+
+    async def broker_sent(self, predicate):
+        """Wait until the broker has handled an operation or notification."""
+        while True:
+            method, params = await self.activity.get()
+            if predicate(method, params):
+                return
 
     async def existing_turn(self, text):
         proc = await self.start_turn(text, exists=True)
@@ -397,3 +657,13 @@ class RustChatTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(stdout, b"")
             self.assertIn("chat subscription ended: error", stderr.decode())
             self.assertEqual([p["message"] for p in self.link.posts + replacement.posts], ["in flight"])
+
+for _name in ("paused_fragment_on_a_new_side_chat", "main_chat_keeps_only_its_own_reply",
+              "main_chat_retracts_a_contradicted_reply", "interruption_after_the_ack",
+              "overflow_before_the_ack", "gap_text_waits_for_full_text",
+              "gap_text_without_full_text_is_incomplete",
+              "reply_lost_in_the_gap_times_out_with_the_gap_flag"):
+    for _kind in KINDS:
+        async def _test(self, name=_name, kind=_kind):
+            await getattr(self, name)(kind)
+        setattr(RustChatTests, f"test_stream_{_name}_{_kind}", _test)
