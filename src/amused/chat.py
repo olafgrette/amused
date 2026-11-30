@@ -344,17 +344,22 @@ _ROW_EVENTS = ("message.user", "message.assistant")
 
 
 class _SharedRouter:
-    """Route shared-chat events to a turn, mirroring the SDK reader.
+    """Route shared-chat events to a turn, mirroring the Rust follower.
 
     The acknowledged ``message.user`` event opens the answer: parentless
     and self-parent message events and parentless statuses that follow it
     count, until another user's message closes it again. Events naming the
     acknowledged message or an already routed reply as parent always
-    count, so a reply under way survives another user's message. Message
-    rows and live events use separate ``seq`` domains for duplicate drops.
-    Routed replies are tracked here; ``Reply.bound`` stays as MuseTurn
-    reports it, so shared delivery is not misclaimed as proven binding.
+    count, so a reply under way survives another user's message. A
+    message first seen outside that window stays out, unless a later done
+    event or saved row links it to the turn. A message that once named
+    another user message as parent stays out for good. Events of other sessions are
+    dropped before the ``seq`` checks; message rows and live events use
+    separate ``seq`` domains for duplicate drops. ``Reply.bound`` stays as
+    MuseTurn reports it, so shared delivery is not misclaimed as proven.
     """
+
+    _MAX_EXCLUDED = 256
 
     def __init__(self, turn, user_ids):
         self.turn = turn
@@ -363,42 +368,76 @@ class _SharedRouter:
         self.last_seq = 0
         self.last_row_seq = 0
         self.routed_ids = set()
+        # Excluded message ID -> True once it named another user message.
+        self.excluded = {}
+        self.require_parent = False
+
+    def admits(self, event):
+        """Whether ``event`` is this turn's session and newer than its ``seq`` domain."""
+        if not isinstance(event, dict) or event.get("type") != "event":
+            return False
+        payload = event.get("payload")
+        if not isinstance(payload, dict):
+            return False
+        event_session = payload.get("session_id") or event.get("session_id")
+        if event_session and self.turn.session_id and event_session != self.turn.session_id:
+            return False
+        seq = event.get("seq")
+        if isinstance(seq, int) and not isinstance(seq, bool):
+            last = self.last_row_seq if event.get("event") in _ROW_EVENTS else self.last_seq
+            return seq > last
+        return True
 
     def feed(self, event):
-        if not isinstance(event, dict) or event.get("type") != "event":
+        if not self.admits(event):
             return []
         seq = event.get("seq")
         if isinstance(seq, int) and not isinstance(seq, bool):
             if event.get("event") in _ROW_EVENTS:
-                if seq <= self.last_row_seq:
-                    return []
                 self.last_row_seq = seq
             else:
-                if seq <= self.last_seq:
-                    return []
                 self.last_seq = seq
-        payload = event.get("payload")
-        if not isinstance(payload, dict):
-            return []
-        event_session = payload.get("session_id") or event.get("session_id")
-        if event_session and self.turn.session_id and event_session != self.turn.session_id:
-            return []
-        message_id = payload.get("message_id") or event.get("message_id") or payload.get("id")
+        payload = event["payload"]
+        name = event.get("event")
+        message_id = payload.get("message_id") or event.get("message_id")
+        if name in _MESSAGE_EVENTS + ("message.user",):
+            # A status's `id` names its task, not a message.
+            message_id = message_id or payload.get("id")
         if not isinstance(message_id, str):
             message_id = None
-        if event.get("event") == "message.user":
+        if name == "message.user":
             self.after_note = message_id in self.user_ids
             return []
         parent = payload.get("reply_to_message_id") or payload.get("parent_message_id")
-        if not isinstance(parent, str):
+        if not isinstance(parent, str) or not parent:
+            # Live Muse sends `reply_to_message_id: ""` for "no parent".
             parent = None
-        if (self.after_note or parent in self.user_ids
-                or message_id in self.turn.replies or parent in self.turn.replies):
-            result = self.turn.feed(event)
-            if message_id is not None and message_id in self.turn.replies:
-                self.routed_ids.add(message_id)
-            return result
-        return []
+        linked = parent in self.user_ids or parent in self.turn.replies
+        anchored = self.after_note and (not self.require_parent or message_id is None)
+        if name in _MESSAGE_EVENTS and message_id is not None and message_id not in self.turn.replies:
+            foreign = parent is not None and parent != message_id and not linked
+            if message_id in self.excluded:
+                self.excluded[message_id] |= foreign
+                # A start can precede our user row. Only a linked done event
+                # or saved row can then claim the message for this turn.
+                claimed = (linked and parent != message_id
+                           and name in ("delta.message_done", "message.assistant"))
+                if self.excluded[message_id] or not claimed:
+                    return []
+                del self.excluded[message_id]
+            elif foreign or not (anchored or linked):
+                if len(self.excluded) < self._MAX_EXCLUDED:
+                    self.excluded[message_id] = foreign
+                else:
+                    # An unrecorded ID could reappear after our user row.
+                    self.require_parent = True
+                return []
+        elif not (anchored or linked or message_id in self.turn.replies):
+            return []
+        result = self.turn.feed(event)
+        if message_id is not None and message_id in self.turn.replies:
+            self.routed_ids.add(message_id)
+        return result
 
 
 def _router(turn, user_ids):
@@ -439,13 +478,19 @@ _MESSAGE_EVENTS = ("delta.message_start", "delta.text_append",
                    "delta.message_done", "message.assistant")
 
 
-def _has_full_text(payload, message_id):
-    """Whether this payload replaces a message's text with display-ready full text.
+_STATUS_EVENTS = ("agent.status", "task.status")
 
-    A draft saved row (``display_text_ready: false``) can hold a partial
-    text, so it never proves that a withheld message is whole.
+
+def _releases_withheld(name, payload, message_id):
+    """Whether this event shows a message's whole text, as the Rust follower decides.
+
+    Only a done event or a display-ready saved row does. A draft row can
+    hold partial text, and MuseTurn takes no text from a start.
     """
-    if payload.get("display_text_ready") is False:
+    if name == "message.assistant":
+        if payload.get("display_text_ready") is False:
+            return False
+    elif name != "delta.message_done":
         return False
     transcript = payload.get("transcript")
     return (isinstance(payload.get("display_text"), str) or isinstance(transcript, str)
@@ -458,9 +503,11 @@ class _Tracker:
 
     On a side chat the turn created, a message whose first event is not
     its start began before the subscription opened. It stays withheld
-    until a full-text replacement. An attributed message whose later event
-    names another parent was never this turn's: MuseTurn ignores that
-    event, so the tracker reports the conflict.
+    until a done event or a display-ready row carries its full text. An
+    attributed message whose later message or status names another parent
+    was never this turn's: MuseTurn ignores that event, so the tracker
+    reports the conflict and retracts the message together with every
+    message attributed through it.
     """
 
     def __init__(self, turn, *, owned, user_ids):
@@ -470,6 +517,10 @@ class _Tracker:
         self.withheld = set()
         self.final = set()
         self.shown = {}
+        self.via = {}
+        # Messages a status linked directly to our message. MuseTurn does not
+        # mark them bound, so the tracker does.
+        self.proven = set()
 
     def feed(self, event):
         """Feed one event; return ``(updates, conflict)``.
@@ -479,21 +530,36 @@ class _Tracker:
         """
         name = event.get("event") if isinstance(event, dict) else None
         payload = event.get("payload") if isinstance(event, dict) else None
-        if name not in _MESSAGE_EVENTS or not isinstance(payload, dict):
+        if name not in _MESSAGE_EVENTS + _STATUS_EVENTS or not isinstance(payload, dict):
             _feed(self.turn, event, owned=self.owned, user_ids=self.user_ids)
             return [], None
-        message_id = payload.get("message_id") or event.get("message_id") or payload.get("id")
+        message_id = payload.get("message_id") or event.get("message_id")
+        if name in _MESSAGE_EVENTS:
+            message_id = message_id or payload.get("id")
         parent = payload.get("reply_to_message_id") or payload.get("parent_message_id")
         session = payload.get("session_id") or event.get("session_id")
-        # Match MuseTurn's own filter: an owned chat drops events without its session.
+        # Apply the filters MuseTurn and the router apply first: an owned
+        # chat drops events without its session; a shared chat drops other
+        # sessions and stale ``seq`` values.
         ours = (session == self.turn.session_id if self.owned
-                else not (session and self.turn.session_id and session != self.turn.session_id))
+                else _router(self.turn, self.user_ids).admits(event))
         routed = _routed_ids(self.turn, owned=self.owned)
         if (ours and isinstance(message_id, str) and message_id in routed
                 and payload.get("role") != "user" and isinstance(parent, str) and parent
                 and parent != message_id and parent not in self.user_ids
                 and parent not in self.turn.replies):
-            return [self._record(message_id, retracted=True)], message_id
+            return self._retract(message_id, routed), message_id
+        if name in _STATUS_EVENTS:
+            records = []
+            if ours and message_id in routed and parent in self.user_ids:
+                # A direct link to our message stands on its own and proves it.
+                self.via[message_id] = None
+                self.proven.add(message_id)
+                records = [self._record(message_id)]
+            _feed(self.turn, event, owned=self.owned, user_ids=self.user_ids)
+            return [record for record in records if record is not None], None
+        linked = isinstance(parent, str) and parent != message_id and (
+            parent in self.user_ids or parent in self.turn.replies)
         known = set(self.turn.replies)
         changed = []
         for item in _feed(self.turn, event, owned=self.owned, user_ids=self.user_ids):
@@ -501,13 +567,27 @@ class _Tracker:
                 continue
             if self.owned and item.message_id not in known and name != "delta.message_start":
                 self.withheld.add(item.message_id)
-            if name != "delta.text_append" and _has_full_text(payload, item.message_id):
+            if item.message_id == message_id and linked:
+                if parent in self.user_ids:
+                    # A direct link to our message stands on its own.
+                    self.via[message_id] = None
+                else:
+                    self.via.setdefault(message_id, parent)
+            if _releases_withheld(name, payload, item.message_id):
                 self.withheld.discard(item.message_id)
-                if name == "message.assistant" and payload.get("display_text_ready") is not False:
+                if name == "message.assistant":
                     self.final.add(item.message_id)
             changed.append(item.message_id)
         records = (self._record(mid) for mid in dict.fromkeys(changed))
         return [record for record in records if record is not None], None
+
+    def _retract(self, message_id, routed):
+        """Retraction records for a message and every message attributed through it."""
+        gone = [message_id]
+        for mid in gone:
+            gone.extend(other for other in routed
+                        if self.via.get(other) == mid and other not in gone)
+        return [self._record(mid, retracted=True) for mid in gone]
 
     def _record(self, message_id, *, retracted=False):
         """The next update record for a message, or None when nothing shown changed."""
@@ -520,7 +600,8 @@ class _Tracker:
             text = reply.text
             state = ("final" if message_id in self.final
                      else "done" if reply.done else "streaming")
-        bound = self.owned or bool(reply is not None and reply.bound)
+        bound = (self.owned or message_id in self.proven
+                 or bool(reply is not None and reply.bound))
         last = self.shown.get(message_id)
         if last is not None and last[1:] == (text, state, bound):
             return None
@@ -535,16 +616,17 @@ class _Tracker:
         return record
 
 
-def _is_complete(turn, *, owned, now, routed_ids=None):
+def _is_complete(turn, *, owned, now, routed_ids=None, require_text=True):
+    """Whether Muse finished the turn. ``require_text=False`` also accepts a
+    turn whose attributed messages carry no text, to report it incomplete."""
+    has_text = (not require_text) or bool(_bound_text(turn, owned=owned, routed_ids=routed_ids))
     if owned:
-        return bool(_bound_text(turn, owned=True)) and (
-            turn.settled(now) or turn.complete(now))
+        return has_text and (turn.settled(now) or turn.complete(now))
     if routed_ids is None:
         routed_ids = _routed_ids(turn, owned=False)
     routed = [reply for reply in turn.replies.values()
               if reply.message_id in routed_ids]
-    return (bool(routed) and all(reply.done for reply in routed)
-            and bool(_bound_text(turn, owned=False, routed_ids=routed_ids))
+    return (bool(routed) and all(reply.done for reply in routed) and has_text
             and (turn.task_finished or now - turn.last_activity >= REPLY_QUIET_S)
             and not turn.busy)
 
@@ -802,22 +884,37 @@ async def _send_run(args, client):
                        "detail": str(exc) or type(exc).__name__})
                 return 1
         tracker = _Tracker(turn, owned=owned, user_ids=user_ids)
-        while True:
+
+        # Quiet time counts from the last output write too: a stalled stdout
+        # write can outlast the quiet period while events wait in the socket.
+        quiet_floor = 0.0
+
+        def finish(*, closed=False):
+            """Print the result if the turn is over; return its exit code or None."""
             now = time.monotonic()
+            # Shift the clock so that quiet is measured from the later of the
+            # last turn activity and the last output write.
+            now -= max(0.0, quiet_floor - turn.last_activity)
             routed_ids = _routed_ids(turn, owned=owned)
-            # Apply every event held before the ACK first: a later held row
-            # can still correct text that already looks complete.
-            if not early and _is_complete(turn, owned=owned, now=now, routed_ids=routed_ids):
-                if tracker.withheld & routed_ids:
-                    # Never present the tail of a message as the whole reply.
-                    _emit({"type": "error", "error": "incomplete",
-                           "detail": "assistant text began before the subscription opened"})
-                    return 1
+            if closed and not turn.task_finished:
+                # After an ordered close no quiet period can follow.
+                return None
+            if tracker.withheld & routed_ids and _is_complete(
+                    turn, owned=owned, now=now, routed_ids=routed_ids, require_text=False):
+                # Never present the tail of a message as the whole reply.
+                _emit({"type": "error", "error": "incomplete",
+                       "detail": "assistant text began before the subscription opened"})
+                return 1
+            if _is_complete(turn, owned=owned, now=now, routed_ids=routed_ids):
                 _emit({"type": "reply",
                        "reply": _bound_text(turn, owned=owned, routed_ids=routed_ids),
                        "message_ids": [reply.message_id for reply in turn.replies.values()
                                        if reply.message_id in routed_ids]})
                 return 0
+            return None
+
+        while True:
+            now = time.monotonic()
             remaining = deadline - now
             if remaining <= 0:
                 record = {"type": "error", "error": "timeout",
@@ -827,11 +924,16 @@ async def _send_run(args, client):
                     record["gap"] = True
                 _emit(record)
                 return 1
+            # Apply every event held before the ACK first: a later held row
+            # can still correct text that already looks complete.
             if early:
                 envelope = early.pop(0)
             else:
+                code = finish()
+                if code is not None:
+                    return code
                 # Wake at the quiet-period boundary even without new events.
-                quiet_at = turn.last_activity + REPLY_QUIET_S
+                quiet_at = max(turn.last_activity, quiet_floor) + REPLY_QUIET_S
                 wait_s = min(remaining, max(0.05, quiet_at - now)) if turn.replies else remaining
                 try:
                     envelope = await _next_notification(client, wait_s)
@@ -842,14 +944,20 @@ async def _send_run(args, client):
                 continue
             method = envelope.get("method")
             if method == TERMINATED:
+                # An ordered close follows every event; a finished turn stands.
+                if note.get("reason") == "closed" and not early:
+                    code = finish(closed=True)
+                    if code is not None:
+                        return code
                 _emit({"type": "error", "error": "terminated", "reason": note.get("reason"),
                        "detail": str(note.get("reason") or "subscription terminated")})
                 return 1
             if method == EVENT:
                 updates, conflict = tracker.feed(note["event"])
-                if args.stream:
+                if args.stream and updates:
                     for record in updates:
                         _emit(record)
+                    quiet_floor = time.monotonic()
                 if conflict is not None:
                     _emit({"type": "error", "error": "attribution_conflict",
                            "message_id": conflict,
