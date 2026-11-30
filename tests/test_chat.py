@@ -8,6 +8,7 @@ import sys
 import tempfile
 import time
 import unittest
+import unittest.mock
 import uuid
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -18,6 +19,7 @@ from musegadget.link_client import HttpStreamError, SideChat
 
 from amused import chat
 from amused.broker import RpcError
+from amused.wire import WireError
 import p3_turn
 
 _DEFAULT_TIMEOUT = object()
@@ -290,6 +292,139 @@ class FakeClient:
 
     def params(self, method):
         return [p for name, p in self.calls if name == method]
+
+
+class SlowAckClient(FakeClient):
+    """Muse acknowledges only after every queued notification was read."""
+
+    async def call(self, method, params):
+        if method == "chat.send_text":
+            while self.notifications:
+                await asyncio.sleep(0)
+        return await super().call(method, params)
+
+
+class ClosingClient(FakeClient):
+    """The broker closes the socket while the send is in flight."""
+
+    def __init__(self, *args, ack_first, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.ack_first = ack_first
+        self.closed = asyncio.Event()
+
+    async def call(self, method, params):
+        if method == "chat.send_text":
+            await self.closed.wait()
+            if not self.ack_first:
+                self.calls.append((method, dict(params)))
+                raise EOFError("control socket closed")
+        return await super().call(method, params)
+
+    async def next_notification(self, timeout=_DEFAULT_TIMEOUT):
+        if self.notifications:
+            return self.notifications.pop(0)
+        self.closed.set()
+        raise EOFError("control socket closed")
+
+
+class StalledFrameClient(FakeClient):
+    """A stalled frame leaves a stored timeout that re-raises without yielding."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.raised = 0
+
+    async def call(self, method, params):
+        if method == "chat.send_text":
+            self.calls.append((method, dict(params)))
+            await asyncio.sleep(0.2)
+            raise RpcError(-32000, "control frame timed out",
+                           {"kind": "outcome_unknown", "sent": "unknown"})
+        return await super().call(method, params)
+
+    async def next_notification(self, timeout=_DEFAULT_TIMEOUT):
+        if self.notifications:
+            return self.notifications.pop(0)
+        self.raised += 1
+        if self.raised > 1000:
+            raise AssertionError("the drain spun without yielding to the send")
+        raise TimeoutError("partial frame timed out")
+
+
+class SlowSendClient(FakeClient):
+    """Muse acknowledges 20 ms after the send; no events follow."""
+
+    async def call(self, method, params):
+        if method == "chat.send_text":
+            await asyncio.sleep(0.02)
+        return await super().call(method, params)
+
+
+class BusyMainClient(FakeClient):
+    """After the queued notifications, another session's status every 3 ms."""
+
+    async def next_notification(self, timeout=_DEFAULT_TIMEOUT):
+        if self.notifications:
+            return self.notifications.pop(0)
+        await asyncio.sleep(0.003)
+        return event(sdk_event("agent.status", session="SIDE", activity_code="working"),
+                     session=None)
+
+
+class EofClient(FakeClient):
+    """The broker closes the control socket after the queued notifications."""
+
+    async def next_notification(self, timeout=_DEFAULT_TIMEOUT):
+        if self.notifications:
+            return self.notifications.pop(0)
+        raise EOFError("control socket closed")
+
+
+class BurstClient(FakeClient):
+    """Models RpcClient: its reader queues one notification per loop turn in
+    64 slots and closes the connection, failing the in-flight send, when
+    they are full. Frames after the ACK are decoded once the send resolved."""
+
+    def __init__(self, burst, after=(), **kwargs):
+        super().__init__(**kwargs)
+        self.burst = list(burst)
+        self.after = list(after)
+        self.queue = []
+        self.failure = None
+        self.changed = asyncio.Event()
+
+    def _put(self, notes):
+        self.queue.extend(notes)
+        self.changed.set()
+
+    async def call(self, method, params):
+        if method != "chat.send_text":
+            return await super().call(method, params)
+        self.calls.append((method, dict(params)))
+        for note in self.burst:
+            if len(self.queue) >= 64:
+                self.failure = WireError("notification queue full")
+                self.changed.set()
+                raise RpcError(-32000, "lost", {"kind": "outcome_unknown"})
+            self._put([note])
+            await asyncio.sleep(0)
+        # The ACK arrives while the CLI waits. The reader resolves it, then
+        # decodes the frames behind it.
+        await asyncio.sleep(0.01)
+        asyncio.get_running_loop().call_soon(self._put, self.after)
+        return {"result": ack_for(params.get("session_id"))}
+
+    async def next_notification(self, timeout=_DEFAULT_TIMEOUT):
+        if self.notifications:
+            return self.notifications.pop(0)
+        effective = 60 if timeout is _DEFAULT_TIMEOUT else timeout
+        async with asyncio.timeout(effective):
+            while not self.queue:
+                if self.failure is not None:
+                    raise self.failure
+                self.changed.clear()
+                await self.changed.wait()
+            return self.queue.pop(0)
 
 
 def env(method, session="S1", sub="sub-1", **extra):
@@ -581,6 +716,511 @@ class CliTests(unittest.IsolatedAsyncioTestCase):
         code, lines = await self.run_cli(client, send_args(
             "--session", "S1", "--text", "hi", "--wait", "--timeout", "5"))
         self.assertEqual((code, client.count("chat.send_text")), (130, 1))
+
+    async def test_fresh_gap_tail_is_incomplete_not_a_reply(self):
+        # The start and first fragment arrived before the subscription opened.
+        tail = [sdk_event("delta.text_append", "A1", parent="A1", session="S1", text=" sky."),
+                sdk_event("delta.message_done", "A1", session="S1"),
+                done_event()]
+        client = FakeClient(False, [ready(), *[event(item) for item in tail]])
+        code, lines = await self.run_cli(client, send_args(
+            "--session", "S1", "--text", "hi", "--wait", "--timeout", "5"))
+        self.assertEqual(code, 1)
+        self.assertEqual(lines[0], {"type": "ack", "ack": ack_for("S1")})
+        self.assertEqual(lines[-1]["error"], "incomplete")
+        self.assertNotIn("reply", [line["type"] for line in lines])
+        self.assertEqual(client.count("chat.send_text"), 1)
+
+    async def test_fresh_gap_tail_replaced_by_full_text_is_the_reply(self):
+        tail = [sdk_event("delta.text_append", "A1", parent="A1", session="S1", text=" sky."),
+                sdk_event("delta.message_done", "A1", session="S1", display_text="Blue sky."),
+                done_event()]
+        client = FakeClient(False, [ready(), *[event(item) for item in tail]])
+        code, lines = await self.run_cli(client, send_args(
+            "--session", "S1", "--text", "hi", "--wait", "--timeout", "5"))
+        self.assertEqual(code, 0)
+        self.assertEqual(lines[-1]["reply"], "Blue sky.")
+
+    async def test_a_draft_row_does_not_complete_withheld_gap_text(self):
+        tail = [sdk_event("delta.text_append", "A1", parent="A1", session="S1", text=" sky."),
+                sdk_event("message.assistant", "A1", session="S1", content="Blu",
+                          display_text_ready=False),
+                sdk_event("delta.message_done", "A1", session="S1"),
+                done_event()]
+        client = FakeClient(False, [ready(), *[event(item) for item in tail]])
+        code, lines = await self.run_cli(client, send_args(
+            "--session", "S1", "--text", "hi", "--wait", "--timeout", "5"))
+        self.assertEqual((code, lines[-1]["error"]), (1, "incomplete"))
+
+    async def test_an_event_without_the_owned_session_is_not_a_conflict(self):
+        stray = sdk_event("message.assistant", "A1", parent="U-x", session=None,
+                          display_text="stray")
+        del stray["session_id"], stray["payload"]["session_id"]
+        rows = [sdk_event("delta.message_start", "A1", session="S1"),
+                sdk_event("delta.text_append", "A1", parent="A1", session="S1", text="mine"),
+                stray,
+                sdk_event("delta.message_done", "A1", session="S1", display_text="mine."),
+                done_event()]
+        client = FakeClient(False, [ready(), *[event(item) for item in rows]])
+        code, lines = await self.run_cli(client, send_args(
+            "--session", "S1", "--text", "hi", "--wait", "--timeout", "5"))
+        self.assertEqual((code, lines[-1].get("reply")), (0, "mine."))
+
+    async def test_contradicted_parent_is_an_attribution_conflict(self):
+        rows = [
+            user_note(),
+            sdk_event("delta.message_start", "A1"),
+            sdk_event("delta.text_append", "A1", parent="A1", text="theirs"),
+            sdk_event("message.assistant", "A1", parent="U-other", display_text="theirs"),
+            sdk_event("task.status", parent="U1", status="completed"),
+        ]
+        client = FakeClient(notifications=[
+            ready(session=None), *[event(item, session=None) for item in rows]])
+        code, lines = await self.run_cli(client, send_args(
+            "--main", "--text", "hi", "--wait", "--timeout", "5"))
+        # Previously the order-attributed text was returned as the reply.
+        self.assertEqual(code, 1)
+        self.assertEqual((lines[-1]["error"], lines[-1]["message_id"]),
+                         ("attribution_conflict", "A1"))
+        self.assertNotIn("reply", [line["type"] for line in lines])
+
+    async def test_timeout_flags_the_first_send_gap_only_on_fresh_chats(self):
+        for exists in (False, True):
+            client = FakeClient(exists, [ready()])
+            code, lines = await self.run_cli(client, send_args(
+                "--session", "S1", "--text", "hi", "--wait", "--timeout", "0.3"))
+            self.assertEqual((code, lines[-1]["error"]), (1, "timeout"))
+            self.assertEqual(lines[-1].get("gap", False), not exists)
+
+    async def test_terminated_send_reports_the_broker_reason(self):
+        client = FakeClient(True, [ready(), env(chat.TERMINATED, reason="slow_consumer",
+                                                 ready=True)])
+        code, lines = await self.run_cli(client, send_args(
+            "--session", "S1", "--text", "hi", "--wait", "--timeout", "5"))
+        self.assertEqual(code, 1)
+        self.assertEqual((lines[-1]["error"], lines[-1]["reason"]),
+                         ("terminated", "slow_consumer"))
+        self.assertEqual(client.count("chat.send_text"), 1)
+
+    async def test_stream_prints_updates_between_ack_and_reply(self):
+        rows = [
+            user_note(),
+            sdk_event("delta.message_start", "A1"),
+            sdk_event("delta.text_append", "A1", parent="A1", text="Fo"),
+            sdk_event("delta.text_append", "A1", parent="A1", text="ur"),
+            sdk_event("delta.message_done", "A1", display_text="Four."),
+            sdk_event("task.status", status="completed"),
+        ]
+        client = FakeClient(notifications=[
+            ready(session=None), *[event(item, session=None) for item in rows]])
+        # --stream implies --wait.
+        code, lines = await self.run_cli(client, send_args(
+            "--main", "--text", "hi", "--stream", "--timeout", "5"))
+        self.assertEqual(code, 0)
+        self.assertEqual(lines[0], {"type": "ack", "ack": ack_for(None)})
+        update = {"type": "update", "message_id": "A1", "bound": False}
+        self.assertEqual(lines[1:-1], [
+            {**update, "rev": 1, "state": "streaming", "text": ""},
+            {**update, "rev": 2, "state": "streaming", "append": "Fo"},
+            {**update, "rev": 3, "state": "streaming", "append": "ur"},
+            {**update, "rev": 4, "state": "done", "append": "."},
+        ])
+        self.assertEqual(lines[-1], {"type": "reply", "reply": "Four.", "message_ids": ["A1"]})
+        self.assertEqual(client.count("chat.send_text"), 1)
+
+    async def test_stream_withholds_gap_text_until_a_full_replacement(self):
+        tail = [sdk_event("delta.text_append", "A1", parent="A1", session="S1", text=" sky."),
+                sdk_event("message.assistant", "A1", session="S1", display_text="Blue sky."),
+                done_event()]
+        client = FakeClient(False, [ready(), *[event(item) for item in tail]])
+        code, lines = await self.run_cli(client, send_args(
+            "--session", "S1", "--text", "hi", "--stream", "--timeout", "5"))
+        self.assertEqual(code, 0)
+        update = {"type": "update", "message_id": "A1", "bound": True}
+        self.assertEqual(lines[1:-1], [
+            {**update, "rev": 1, "state": "withheld", "text": ""},
+            {**update, "rev": 2, "state": "final", "append": "Blue sky."},
+        ])
+        self.assertEqual(lines[-1]["reply"], "Blue sky.")
+
+    async def test_stream_retracts_a_contradicted_message_before_the_error(self):
+        rows = [
+            user_note(),
+            sdk_event("delta.message_start", "A1"),
+            sdk_event("delta.text_append", "A1", parent="A1", text="theirs"),
+            sdk_event("message.assistant", "A1", parent="U-other", display_text="theirs"),
+        ]
+        client = FakeClient(notifications=[
+            ready(session=None), *[event(item, session=None) for item in rows]])
+        code, lines = await self.run_cli(client, send_args(
+            "--main", "--text", "hi", "--stream", "--timeout", "5"))
+        self.assertEqual(code, 1)
+        self.assertEqual(lines[-2], {"type": "update", "message_id": "A1", "rev": 3,
+                                     "state": "retracted", "bound": False, "text": ""})
+        self.assertEqual(lines[-1]["error"], "attribution_conflict")
+
+    async def test_closed_connection_after_ack_is_unavailable_not_invalid_ack(self):
+        client = FakeClient(True, [ready()])
+        calls = {"n": 0}
+
+        async def overflowing(timeout=None):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return ready()
+            # rpc_client raises this when its local notification queue fills.
+            raise WireError("notification queue full")
+        client.next_notification = overflowing
+        code, lines = await self.run_cli(client, send_args(
+            "--session", "S1", "--text", "hi", "--stream", "--timeout", "5"))
+        self.assertEqual(code, 1)
+        self.assertEqual(lines[0]["type"], "ack")
+        self.assertEqual(lines[-1]["error"], "unavailable")
+        self.assertEqual(client.count("chat.send_text"), 1)
+
+    async def test_events_before_a_slow_ack_are_held_and_applied_in_order(self):
+        rows = [
+            user_note(),
+            sdk_event("delta.message_start", "A1"),
+            sdk_event("delta.text_append", "A1", parent="A1", text="Four."),
+            sdk_event("delta.message_done", "A1"),
+            sdk_event("task.status", status="completed"),
+        ]
+        client = SlowAckClient(notifications=[
+            ready(session=None), *[event(item, session=None) for item in rows]])
+        code, lines = await self.run_cli(client, send_args(
+            "--main", "--text", "hi", "--wait", "--timeout", "5"))
+        self.assertEqual(code, 0)
+        self.assertEqual(lines[-1]["reply"], "Four.")
+
+    async def test_early_event_overflow_keeps_the_ack_and_never_resends(self):
+        busy = [event(sdk_event("agent.status", seq=seq, activity_code="working"), session=None)
+                for seq in range(1, 71)]
+        client = SlowAckClient(notifications=[ready(session=None), *busy])
+        code, lines = await self.run_cli(client, send_args(
+            "--main", "--text", "hi", "--stream", "--timeout", "5"))
+        self.assertEqual(code, 1)
+        self.assertEqual(lines[0], {"type": "ack", "ack": ack_for(None)})
+        self.assertEqual((lines[-1]["error"], lines[-1]["reason"]),
+                         ("terminated", "slow_consumer"))
+        self.assertEqual(client.count("chat.send_text"), 1)
+
+    async def test_close_during_the_send_reports_outcome_unknown(self):
+        client = ClosingClient(notifications=[ready(session=None)], ack_first=False)
+        code, lines = await self.run_cli(client, send_args(
+            "--main", "--text", "hi", "--stream", "--timeout", "5"))
+        self.assertEqual(code, 1)
+        self.assertEqual([line["type"] for line in lines], ["error"])
+        self.assertEqual(lines[0]["error"], "outcome_unknown")
+        self.assertEqual(client.count("chat.send_text"), 1)
+
+    async def test_close_right_after_the_ack_keeps_the_ack(self):
+        client = ClosingClient(notifications=[ready(session=None)], ack_first=True)
+        code, lines = await self.run_cli(client, send_args(
+            "--main", "--text", "hi", "--stream", "--timeout", "5"))
+        self.assertEqual(code, 1)
+        self.assertEqual(lines[0], {"type": "ack", "ack": ack_for(None)})
+        self.assertEqual(lines[-1]["error"], "unavailable")
+        self.assertEqual(client.count("chat.send_text"), 1)
+
+    async def test_a_stored_frame_timeout_does_not_spin_the_drain(self):
+        client = StalledFrameClient(notifications=[ready(session=None)])
+        code, lines = await self.run_cli(client, send_args(
+            "--main", "--text", "hi", "--wait", "--timeout", "5"))
+        self.assertEqual(code, 1)
+        self.assertEqual(lines[-1]["error"], "outcome_unknown")
+        self.assertLess(client.raised, 20)
+        self.assertEqual(client.count("chat.send_text"), 1)
+
+    async def test_interrupt_right_after_the_ack_keeps_the_ack(self):
+        client = SlowSendClient(notifications=[ready(session=None)])
+        args = send_args("--main", "--text", "hi", "--stream", "--timeout", "5")
+        out = io.StringIO()
+        with redirect_stdout(out):
+            task = asyncio.create_task(args.sdk_run(args, client))
+            while not client.count("chat.send_text"):
+                await asyncio.sleep(0.001)
+            # The ACK returned 10 ms ago; the interrupt must not hide it.
+            await asyncio.sleep(0.01)
+            task.cancel()
+            code = await task
+        lines = [json.loads(x) for x in out.getvalue().splitlines() if x.strip()]
+        self.assertEqual(code, 130)
+        self.assertEqual(lines[0], {"type": "ack", "ack": ack_for(None)})
+        self.assertEqual(lines[-1]["error"], "interrupted")
+        self.assertEqual(client.count("chat.send_text"), 1)
+
+    async def test_held_events_all_apply_before_completion(self):
+        rows = [
+            user_note(),
+            sdk_event("delta.message_start", "A1"),
+            sdk_event("delta.text_append", "A1", parent="A1", text="Hello"),
+            sdk_event("delta.message_done", "A1"),
+            sdk_event("task.status", status="completed"),
+            sdk_event("message.assistant", "A1", parent="U1", display_text="Hello there."),
+        ]
+        client = SlowAckClient(notifications=[
+            ready(session=None), *[event(item, session=None) for item in rows]])
+        code, lines = await self.run_cli(client, send_args(
+            "--main", "--text", "hi", "--wait", "--timeout", "5"))
+        self.assertEqual(code, 0)
+        self.assertEqual(lines[-1]["reply"], "Hello there.")
+
+    async def test_completion_waits_for_events_pending_after_a_stalled_write(self):
+        rows = [
+            user_note(),
+            sdk_event("delta.message_start", "A1"),
+            sdk_event("delta.text_append", "A1", parent="A1", text="Four."),
+            sdk_event("delta.message_done", "A1"),
+            sdk_event("message.assistant", "A1", parent="U1", display_text="Five."),
+            sdk_event("task.status", status="completed"),
+        ]
+        client = FakeClient(notifications=[
+            ready(session=None), *[event(item, session=None) for item in rows]])
+        emit = chat._emit
+
+        def stalled(record):
+            emit(record)
+            if record.get("state") == "done":
+                time.sleep(0.3)  # stdout blocked past the quiet period
+        with unittest.mock.patch.object(chat, "REPLY_QUIET_S", 0.2), \
+                unittest.mock.patch.object(chat, "_emit", stalled):
+            code, lines = await self.run_cli(client, send_args(
+                "--main", "--text", "hi", "--stream", "--timeout", "5"))
+        # Previously the quiet period completed the stale "Four.".
+        self.assertEqual((code, lines[-1]["reply"]), (0, "Five."))
+
+    async def test_a_reply_first_seen_before_our_message_stays_out(self):
+        rows = [
+            user_note("U-other"),
+            sdk_event("delta.message_start", "A-old"),
+            user_note(),
+            sdk_event("delta.message_done", "A-old", display_text="other person's answer"),
+            sdk_event("message.assistant", "A", parent="U1", display_text="mine"),
+            sdk_event("task.status", parent="U1", status="completed"),
+        ]
+        client = FakeClient(notifications=[
+            ready(session=None), *[event(item, session=None) for item in rows]])
+        code, lines = await self.run_cli(client, send_args(
+            "--main", "--text", "hi", "--stream", "--timeout", "5"))
+        self.assertEqual(code, 0)
+        self.assertEqual((lines[-1]["reply"], lines[-1]["message_ids"]), ("mine", ["A"]))
+        self.assertNotIn("A-old", [line.get("message_id") for line in lines])
+
+    async def test_a_reply_that_named_another_message_stays_out(self):
+        # Mirrors the Rust an_explicit_foreign_parent_prevents_later_reassignment.
+        rows = [
+            sdk_event("delta.message_start", "disputed"),
+            sdk_event("message.assistant", "disputed", parent="U-other", content="theirs"),
+            user_note(),
+            sdk_event("message.assistant", "disputed", parent="U1", content="contradiction"),
+            sdk_event("message.assistant", "A", parent="U1", content="mine"),
+            sdk_event("delta.message_done", "disputed", parent="U1",
+                      display_text="contradiction"),
+            sdk_event("task.status", parent="U1", status="completed"),
+        ]
+        client = FakeClient(notifications=[
+            ready(session=None), *[event(item, session=None) for item in rows]])
+        code, lines = await self.run_cli(client, send_args(
+            "--main", "--text", "hi", "--wait", "--timeout", "5"))
+        self.assertEqual(code, 0)
+        self.assertEqual((lines[-1]["reply"], lines[-1]["message_ids"]), ("mine", ["A"]))
+
+    async def test_unrelated_traffic_does_not_delay_a_finished_reply(self):
+        rows = [user_note(), sdk_event("message.assistant", "A", parent="U1", display_text="mine"),
+                sdk_event("task.status", parent="U1", status="completed")]
+        client = BusyMainClient(notifications=[
+            ready(session=None), *[event(item, session=None) for item in rows]])
+        code, lines = await self.run_cli(client, send_args(
+            "--main", "--text", "hi", "--stream", "--timeout", "2"))
+        self.assertEqual((code, lines[-1].get("reply")), (0, "mine"))
+
+    async def test_a_clean_close_after_a_finished_reply_keeps_the_reply(self):
+        rows = [user_note(), sdk_event("message.assistant", "A", parent="U1", display_text="mine"),
+                sdk_event("task.status", parent="U1", status="completed")]
+        client = EofClient(notifications=[
+            ready(session=None), *[event(item, session=None) for item in rows]])
+        code, lines = await self.run_cli(client, send_args(
+            "--main", "--text", "hi", "--stream", "--timeout", "5"))
+        self.assertEqual((code, lines[-1].get("reply")), (0, "mine"))
+
+    async def test_a_reply_proven_on_its_own_survives_its_first_parent(self):
+        rows = [
+            user_note(),
+            sdk_event("delta.message_start", "A"),
+            user_note("U-other"),
+            sdk_event("message.assistant", "B", parent="A", display_text="draft"),
+            sdk_event("message.assistant", "B", parent="U1", display_text="mine"),
+            sdk_event("message.assistant", "A", parent="U-other", display_text="theirs"),
+        ]
+        client = FakeClient(notifications=[
+            ready(session=None), *[event(item, session=None) for item in rows]])
+        code, lines = await self.run_cli(client, send_args(
+            "--main", "--text", "hi", "--stream", "--timeout", "5"))
+        self.assertEqual((code, lines[-1]["error"]), (1, "attribution_conflict"))
+        retracted = {line["message_id"] for line in lines
+                     if line.get("state") == "retracted"}
+        self.assertEqual(retracted, {"A"})
+
+    async def test_a_burst_before_the_ack_keeps_the_ack(self):
+        busy = [event(sdk_event("agent.status", seq=seq, activity_code="working"), session=None)
+                for seq in range(1, 129)]
+        client = BurstClient(busy, notifications=[ready(session=None)])
+        code, lines = await self.run_cli(client, send_args(
+            "--main", "--text", "hi", "--stream", "--timeout", "5"))
+        self.assertEqual(code, 1)
+        self.assertEqual(lines[0], {"type": "ack", "ack": ack_for(None)})
+        self.assertEqual((lines[-1]["error"], lines[-1]["reason"]),
+                         ("terminated", "slow_consumer"))
+        self.assertEqual(client.count("chat.send_text"), 1)
+
+    async def test_events_after_the_ack_do_not_count_as_early(self):
+        busy = [event(sdk_event("agent.status", seq=seq, activity_code="working"), session=None)
+                for seq in range(1, 65)]
+        after = [event(item, session=None) for item in (
+            user_note(),
+            sdk_event("message.assistant", "A", parent="U1", display_text="mine"),
+            sdk_event("task.status", parent="U1", status="completed"))]
+        client = BurstClient(busy, after, notifications=[ready(session=None)])
+        code, lines = await self.run_cli(client, send_args(
+            "--main", "--text", "hi", "--stream", "--timeout", "5"))
+        self.assertEqual((code, lines[-1].get("reply")), (0, "mine"))
+
+    async def test_an_empty_parent_field_names_no_parent(self):
+        rows = [
+            user_note(),
+            sdk_event("delta.message_start", "A", parent="", reply_to_message_id=""),
+            sdk_event("delta.text_append", "A", parent="A", text="mi"),
+            sdk_event("message.assistant", "A", parent="U1", display_text="mine"),
+            sdk_event("task.status", parent="U1", status="completed"),
+        ]
+        client = FakeClient(notifications=[
+            ready(session=None), *[event(item, session=None) for item in rows]])
+        code, lines = await self.run_cli(client, send_args(
+            "--main", "--text", "hi", "--stream", "--timeout", "5"))
+        self.assertEqual((code, lines[-1].get("reply")), (0, "mine"))
+
+    async def test_a_status_linking_a_reply_to_our_message_proves_it_on_its_own(self):
+        rows = [
+            user_note(),
+            sdk_event("delta.message_start", "A"),
+            user_note("U-other"),
+            sdk_event("message.assistant", "B", parent="A", display_text="mine"),
+            sdk_event("task.status", "B", reply_to_message_id="U1", status="running"),
+            sdk_event("message.assistant", "A", parent="U-other", display_text="theirs"),
+        ]
+        client = FakeClient(notifications=[
+            ready(session=None), *[event(item, session=None) for item in rows]])
+        code, lines = await self.run_cli(client, send_args(
+            "--main", "--text", "hi", "--stream", "--timeout", "5"))
+        self.assertEqual((code, lines[-1]["error"]), (1, "attribution_conflict"))
+        retracted = {line["message_id"] for line in lines
+                     if line.get("state") == "retracted"}
+        self.assertEqual(retracted, {"A"})
+        # The status proved B, published as a new revision.
+        last_b = [line for line in lines if line.get("message_id") == "B"][-1]
+        self.assertEqual((last_b["bound"], last_b["rev"], last_b["state"]), (True, 2, "final"))
+
+    async def test_a_stale_row_is_not_an_attribution_conflict(self):
+        rows = [
+            user_note(seq=5),
+            sdk_event("message.assistant", "A", parent="U1", seq=7, display_text="mine"),
+            sdk_event("message.assistant", "A", parent="U-other", seq=6, display_text="stale"),
+            sdk_event("task.status", parent="U1", status="completed"),
+        ]
+        client = FakeClient(notifications=[
+            ready(session=None), *[event(item, session=None) for item in rows]])
+        code, lines = await self.run_cli(client, send_args(
+            "--main", "--text", "hi", "--wait", "--timeout", "5"))
+        self.assertEqual((code, lines[-1].get("reply")), (0, "mine"))
+
+    async def test_another_session_does_not_advance_the_seq_domain(self):
+        rows = [
+            user_note("U-side", session="SIDE", seq=500),
+            user_note(seq=12),
+            sdk_event("delta.message_start", "A1", seq=1),
+            sdk_event("delta.message_done", "A1", seq=2, display_text="ok"),
+            sdk_event("task.status", seq=3, status="completed"),
+        ]
+        client = FakeClient(notifications=[
+            ready(session=None), *[event(item, session=None) for item in rows]])
+        code, lines = await self.run_cli(client, send_args(
+            "--main", "--text", "hi", "--wait", "--timeout", "5"))
+        self.assertEqual((code, lines[-1].get("reply")), (0, "ok"))
+
+    async def test_a_retraction_also_retracts_replies_attributed_through_it(self):
+        rows = [
+            user_note(),
+            sdk_event("delta.message_start", "A"),
+            user_note("U-other"),
+            sdk_event("message.assistant", "B", parent="A", display_text="their child"),
+            sdk_event("message.assistant", "A", parent="U-other", display_text="theirs"),
+        ]
+        client = FakeClient(notifications=[
+            ready(session=None), *[event(item, session=None) for item in rows]])
+        code, lines = await self.run_cli(client, send_args(
+            "--main", "--text", "hi", "--stream", "--timeout", "5"))
+        self.assertEqual((code, lines[-1]["error"]), (1, "attribution_conflict"))
+        retracted = {line["message_id"] for line in lines
+                     if line.get("state") == "retracted"}
+        self.assertEqual(retracted, {"A", "B"})
+
+    async def test_a_status_naming_another_message_disproves_attribution(self):
+        rows = [
+            user_note(),
+            sdk_event("delta.message_start", "A"),
+            sdk_event("delta.text_append", "A", parent="A", text="theirs"),
+            sdk_event("task.status", "A", reply_to_message_id="U2", status="running"),
+            sdk_event("delta.message_done", "A"),
+            sdk_event("task.status", parent="U1", status="completed"),
+        ]
+        client = FakeClient(notifications=[
+            ready(session=None), *[event(item, session=None) for item in rows]])
+        code, lines = await self.run_cli(client, send_args(
+            "--main", "--text", "hi", "--stream", "--timeout", "5"))
+        self.assertEqual((code, lines[-1]["error"]), (1, "attribution_conflict"))
+
+    async def test_a_finished_turn_with_only_textless_gap_messages_is_incomplete(self):
+        rows = [sdk_event("delta.message_done", "A1", session="S1"), done_event()]
+        client = FakeClient(False, [ready(), *[event(item) for item in rows]])
+        start = time.monotonic()
+        code, lines = await self.run_cli(client, send_args(
+            "--session", "S1", "--text", "hi", "--wait", "--timeout", "5"))
+        # Previously this waited for the deadline and timed out.
+        self.assertEqual((code, lines[-1]["error"]), (1, "incomplete"))
+        self.assertLess(time.monotonic() - start, 4)
+
+    async def test_an_ordered_close_before_the_ack_keeps_a_finished_reply(self):
+        rows = [
+            user_note(),
+            sdk_event("message.assistant", "A", parent="U1", display_text="answer"),
+            sdk_event("task.status", parent="U1", status="completed"),
+        ]
+        client = SlowAckClient(notifications=[
+            ready(session=None), *[event(item, session=None) for item in rows],
+            env(chat.TERMINATED, session=None, reason="closed", ready=True)])
+        code, lines = await self.run_cli(client, send_args(
+            "--main", "--text", "hi", "--stream", "--timeout", "5"))
+        self.assertEqual((code, lines[-1].get("reply")), (0, "answer"))
+
+    async def test_only_a_done_event_or_ready_row_releases_withheld_text(self):
+        # A late start with a content field does not show the whole text.
+        late_start = [sdk_event("delta.text_append", "A1", parent="A1", session="S1", text=" sky."),
+                      sdk_event("delta.message_start", "A1", session="S1", content=""),
+                      sdk_event("delta.message_done", "A1", session="S1"),
+                      done_event()]
+        client = FakeClient(False, [ready(), *[event(item) for item in late_start]])
+        code, lines = await self.run_cli(client, send_args(
+            "--session", "S1", "--text", "hi", "--wait", "--timeout", "5"))
+        self.assertEqual((code, lines[-1]["error"]), (1, "incomplete"))
+        # A done event with full text releases it, as in the Rust follower.
+        done = [sdk_event("delta.text_append", "A1", parent="A1", session="S1", text=" sky."),
+                sdk_event("delta.message_done", "A1", session="S1", display_text="Blue sky.",
+                          display_text_ready=False),
+                done_event()]
+        client = FakeClient(False, [ready(), *[event(item) for item in done]])
+        code, lines = await self.run_cli(client, send_args(
+            "--session", "S1", "--text", "hi", "--wait", "--timeout", "5"))
+        self.assertEqual((code, lines[-1].get("reply")), (0, "Blue sky."))
 
     async def test_no_wait_main_ack_only(self):
         client = FakeClient()

@@ -10,7 +10,13 @@ its reply is an explicit ``chat.terminated`` notification.
 
 CLI NDJSON on stdout: ``{"type":"ack","ack":{...}}`` (the unwrapped raw
 acknowledgement), ``{"type":"reply","reply":...,"message_ids":[...]}``,
-``{"type":"error","error":...,"detail":...}``.
+``{"type":"error","error":...,"detail":...}``. A ``terminated`` error adds
+the broker's ``reason``; a ``timeout`` on a side chat the turn created adds
+``"gap": true``. ``incomplete`` and ``attribution_conflict`` follow the
+rules in DESIGN.md#chat-turns. ``send --stream`` adds, between the ack and
+the result, ``{"type":"update","message_id":...,"rev":N,"state":...,
+"bound":...}`` with ``text`` on a message's first line and ``append`` while
+its text only grows.
 """
 
 from __future__ import annotations
@@ -21,9 +27,10 @@ import re
 import time
 
 from musegadget.link_client import HttpStreamError, RequestRejected, acknowledgement
-from musegadget.muse_turn import MuseTurn, ReplayScope, REPLY_QUIET_S
+from musegadget.muse_turn import MuseTurn, ReplayScope, Reply, REPLY_QUIET_S, transcript_text
 
 from .broker import RpcError
+from .wire import WireError
 
 OPERATIONS = frozenset({
     "chat.lookup",
@@ -337,17 +344,22 @@ _ROW_EVENTS = ("message.user", "message.assistant")
 
 
 class _SharedRouter:
-    """Route shared-chat events to a turn, mirroring the SDK reader.
+    """Route shared-chat events to a turn, mirroring the Rust follower.
 
     The acknowledged ``message.user`` event opens the answer: parentless
     and self-parent message events and parentless statuses that follow it
     count, until another user's message closes it again. Events naming the
     acknowledged message or an already routed reply as parent always
-    count, so a reply under way survives another user's message. Message
-    rows and live events use separate ``seq`` domains for duplicate drops.
-    Routed replies are tracked here; ``Reply.bound`` stays as MuseTurn
-    reports it, so shared delivery is not misclaimed as proven binding.
+    count, so a reply under way survives another user's message. A
+    message first seen outside that window stays out, unless a later done
+    event or saved row links it to the turn. A message that once named
+    another user message as parent stays out for good. Events of other sessions are
+    dropped before the ``seq`` checks; message rows and live events use
+    separate ``seq`` domains for duplicate drops. ``Reply.bound`` stays as
+    MuseTurn reports it, so shared delivery is not misclaimed as proven.
     """
+
+    _MAX_EXCLUDED = 256
 
     def __init__(self, turn, user_ids):
         self.turn = turn
@@ -356,42 +368,76 @@ class _SharedRouter:
         self.last_seq = 0
         self.last_row_seq = 0
         self.routed_ids = set()
+        # Excluded message ID -> True once it named another user message.
+        self.excluded = {}
+        self.require_parent = False
+
+    def admits(self, event):
+        """Whether ``event`` is this turn's session and newer than its ``seq`` domain."""
+        if not isinstance(event, dict) or event.get("type") != "event":
+            return False
+        payload = event.get("payload")
+        if not isinstance(payload, dict):
+            return False
+        event_session = payload.get("session_id") or event.get("session_id")
+        if event_session and self.turn.session_id and event_session != self.turn.session_id:
+            return False
+        seq = event.get("seq")
+        if isinstance(seq, int) and not isinstance(seq, bool):
+            last = self.last_row_seq if event.get("event") in _ROW_EVENTS else self.last_seq
+            return seq > last
+        return True
 
     def feed(self, event):
-        if not isinstance(event, dict) or event.get("type") != "event":
+        if not self.admits(event):
             return []
         seq = event.get("seq")
         if isinstance(seq, int) and not isinstance(seq, bool):
             if event.get("event") in _ROW_EVENTS:
-                if seq <= self.last_row_seq:
-                    return []
                 self.last_row_seq = seq
             else:
-                if seq <= self.last_seq:
-                    return []
                 self.last_seq = seq
-        payload = event.get("payload")
-        if not isinstance(payload, dict):
-            return []
-        event_session = payload.get("session_id") or event.get("session_id")
-        if event_session and self.turn.session_id and event_session != self.turn.session_id:
-            return []
-        message_id = payload.get("message_id") or event.get("message_id") or payload.get("id")
+        payload = event["payload"]
+        name = event.get("event")
+        message_id = payload.get("message_id") or event.get("message_id")
+        if name in _MESSAGE_EVENTS + ("message.user",):
+            # A status's `id` names its task, not a message.
+            message_id = message_id or payload.get("id")
         if not isinstance(message_id, str):
             message_id = None
-        if event.get("event") == "message.user":
+        if name == "message.user":
             self.after_note = message_id in self.user_ids
             return []
         parent = payload.get("reply_to_message_id") or payload.get("parent_message_id")
-        if not isinstance(parent, str):
+        if not isinstance(parent, str) or not parent:
+            # Live Muse sends `reply_to_message_id: ""` for "no parent".
             parent = None
-        if (self.after_note or parent in self.user_ids
-                or message_id in self.turn.replies or parent in self.turn.replies):
-            result = self.turn.feed(event)
-            if message_id is not None and message_id in self.turn.replies:
-                self.routed_ids.add(message_id)
-            return result
-        return []
+        linked = parent in self.user_ids or parent in self.turn.replies
+        anchored = self.after_note and (not self.require_parent or message_id is None)
+        if name in _MESSAGE_EVENTS and message_id is not None and message_id not in self.turn.replies:
+            foreign = parent is not None and parent != message_id and not linked
+            if message_id in self.excluded:
+                self.excluded[message_id] |= foreign
+                # A start can precede our user row. Only a linked done event
+                # or saved row can then claim the message for this turn.
+                claimed = (linked and parent != message_id
+                           and name in ("delta.message_done", "message.assistant"))
+                if self.excluded[message_id] or not claimed:
+                    return []
+                del self.excluded[message_id]
+            elif foreign or not (anchored or linked):
+                if len(self.excluded) < self._MAX_EXCLUDED:
+                    self.excluded[message_id] = foreign
+                else:
+                    # An unrecorded ID could reappear after our user row.
+                    self.require_parent = True
+                return []
+        elif not (anchored or linked or message_id in self.turn.replies):
+            return []
+        result = self.turn.feed(event)
+        if message_id is not None and message_id in self.turn.replies:
+            self.routed_ids.add(message_id)
+        return result
 
 
 def _router(turn, user_ids):
@@ -428,16 +474,159 @@ def _bound_text(turn, *, owned, routed_ids=None):
     return "\n\n".join(texts)
 
 
-def _is_complete(turn, *, owned, now, routed_ids=None):
+_MESSAGE_EVENTS = ("delta.message_start", "delta.text_append",
+                   "delta.message_done", "message.assistant")
+
+
+_STATUS_EVENTS = ("agent.status", "task.status")
+
+
+def _releases_withheld(name, payload, message_id):
+    """Whether this event shows a message's whole text, as the Rust follower decides.
+
+    Only a done event or a display-ready saved row does. A draft row can
+    hold partial text, and MuseTurn takes no text from a start.
+    """
+    if name == "message.assistant":
+        if payload.get("display_text_ready") is False:
+            return False
+    elif name != "delta.message_done":
+        return False
+    transcript = payload.get("transcript")
+    return (isinstance(payload.get("display_text"), str) or isinstance(transcript, str)
+            or bool(transcript_text(transcript, message_id))
+            or isinstance(payload.get("content"), str))
+
+
+class _Tracker:
+    """Gap and attribution state of one turn's messages, around MuseTurn.
+
+    On a side chat the turn created, a message whose first event is not
+    its start began before the subscription opened. It stays withheld
+    until a done event or a display-ready row carries its full text. An
+    attributed message whose later message or status names another parent
+    was never this turn's: MuseTurn ignores that event, so the tracker
+    reports the conflict and retracts the message together with every
+    message attributed through it.
+    """
+
+    def __init__(self, turn, *, owned, user_ids):
+        self.turn = turn
+        self.owned = owned
+        self.user_ids = set(user_ids)
+        self.withheld = set()
+        self.final = set()
+        self.shown = {}
+        self.via = {}
+        # Messages a status linked directly to our message. MuseTurn does not
+        # mark them bound, so the tracker does.
+        self.proven = set()
+
+    def feed(self, event):
+        """Feed one event; return ``(updates, conflict)``.
+
+        ``updates`` are the update records of messages this event changed.
+        ``conflict`` is the ID of a contradicted message, or None.
+        """
+        name = event.get("event") if isinstance(event, dict) else None
+        payload = event.get("payload") if isinstance(event, dict) else None
+        if name not in _MESSAGE_EVENTS + _STATUS_EVENTS or not isinstance(payload, dict):
+            _feed(self.turn, event, owned=self.owned, user_ids=self.user_ids)
+            return [], None
+        message_id = payload.get("message_id") or event.get("message_id")
+        if name in _MESSAGE_EVENTS:
+            message_id = message_id or payload.get("id")
+        parent = payload.get("reply_to_message_id") or payload.get("parent_message_id")
+        session = payload.get("session_id") or event.get("session_id")
+        # Apply the filters MuseTurn and the router apply first: an owned
+        # chat drops events without its session; a shared chat drops other
+        # sessions and stale ``seq`` values.
+        ours = (session == self.turn.session_id if self.owned
+                else _router(self.turn, self.user_ids).admits(event))
+        routed = _routed_ids(self.turn, owned=self.owned)
+        if (ours and isinstance(message_id, str) and message_id in routed
+                and payload.get("role") != "user" and isinstance(parent, str) and parent
+                and parent != message_id and parent not in self.user_ids
+                and parent not in self.turn.replies):
+            return self._retract(message_id, routed), message_id
+        if name in _STATUS_EVENTS:
+            records = []
+            if ours and message_id in routed and parent in self.user_ids:
+                # A direct link to our message stands on its own and proves it.
+                self.via[message_id] = None
+                self.proven.add(message_id)
+                records = [self._record(message_id)]
+            _feed(self.turn, event, owned=self.owned, user_ids=self.user_ids)
+            return [record for record in records if record is not None], None
+        linked = isinstance(parent, str) and parent != message_id and (
+            parent in self.user_ids or parent in self.turn.replies)
+        known = set(self.turn.replies)
+        changed = []
+        for item in _feed(self.turn, event, owned=self.owned, user_ids=self.user_ids):
+            if not isinstance(item, Reply):
+                continue
+            if self.owned and item.message_id not in known and name != "delta.message_start":
+                self.withheld.add(item.message_id)
+            if item.message_id == message_id and linked:
+                if parent in self.user_ids:
+                    # A direct link to our message stands on its own.
+                    self.via[message_id] = None
+                else:
+                    self.via.setdefault(message_id, parent)
+            if _releases_withheld(name, payload, item.message_id):
+                self.withheld.discard(item.message_id)
+                if name == "message.assistant":
+                    self.final.add(item.message_id)
+            changed.append(item.message_id)
+        records = (self._record(mid) for mid in dict.fromkeys(changed))
+        return [record for record in records if record is not None], None
+
+    def _retract(self, message_id, routed):
+        """Retraction records for a message and every message attributed through it."""
+        gone = [message_id]
+        for mid in gone:
+            gone.extend(other for other in routed
+                        if self.via.get(other) == mid and other not in gone)
+        return [self._record(mid, retracted=True) for mid in gone]
+
+    def _record(self, message_id, *, retracted=False):
+        """The next update record for a message, or None when nothing shown changed."""
+        reply = self.turn.replies.get(message_id)
+        if retracted:
+            text, state = "", "retracted"
+        elif message_id in self.withheld:
+            text, state = "", "withheld"
+        else:
+            text = reply.text
+            state = ("final" if message_id in self.final
+                     else "done" if reply.done else "streaming")
+        bound = (self.owned or message_id in self.proven
+                 or bool(reply is not None and reply.bound))
+        last = self.shown.get(message_id)
+        if last is not None and last[1:] == (text, state, bound):
+            return None
+        rev = 1 if last is None else last[0] + 1
+        self.shown[message_id] = (rev, text, state, bound)
+        record = {"type": "update", "message_id": message_id, "rev": rev,
+                  "state": state, "bound": bound}
+        if last is not None and text.startswith(last[1]):
+            record["append"] = text[len(last[1]):]
+        else:
+            record["text"] = text
+        return record
+
+
+def _is_complete(turn, *, owned, now, routed_ids=None, require_text=True):
+    """Whether Muse finished the turn. ``require_text=False`` also accepts a
+    turn whose attributed messages carry no text, to report it incomplete."""
+    has_text = (not require_text) or bool(_bound_text(turn, owned=owned, routed_ids=routed_ids))
     if owned:
-        return bool(_bound_text(turn, owned=True)) and (
-            turn.settled(now) or turn.complete(now))
+        return has_text and (turn.settled(now) or turn.complete(now))
     if routed_ids is None:
         routed_ids = _routed_ids(turn, owned=False)
     routed = [reply for reply in turn.replies.values()
               if reply.message_id in routed_ids]
-    return (bool(routed) and all(reply.done for reply in routed)
-            and bool(_bound_text(turn, owned=False, routed_ids=routed_ids))
+    return (bool(routed) and all(reply.done for reply in routed) and has_text
             and (turn.task_finished or now - turn.last_activity >= REPLY_QUIET_S)
             and not turn.busy)
 
@@ -447,6 +636,71 @@ async def _call_within(client, method, params, deadline):
     if remaining <= 0:
         raise TimeoutError("operation exceeded its deadline")
     return await asyncio.wait_for(client.call(method, params), remaining)
+
+
+_EARLY_EVENTS = 64
+
+
+async def _send_draining(client, sending, subscription_id, session_id):
+    """Read this subscription's notifications while ``sending`` runs.
+
+    The RPC client queues at most 64 notifications, and a full queue closes
+    the connection. A busy shared chat can deliver more than that before
+    Muse acknowledges the send, which would lose an acknowledgement Muse
+    already gave. Hold up to 64 events here instead. Beyond that the caller
+    reports a slow consumer after the acknowledgement, as the Rust client does.
+    The read and the send are awaited together, so the acknowledgement is
+    returned as soon as it arrives.
+    Returns ``(raw_ack, early_notifications, overflow)``.
+    """
+    early, events, overflow, reading = [], 0, False, None
+    try:
+        # Let the send start before reading. A failure while reading must
+        # follow the dispatched request, as it did without this drain.
+        await asyncio.sleep(0)
+        while not sending.done():
+            reading = asyncio.ensure_future(_next_notification(client, None))
+            await asyncio.wait({sending, reading}, return_when=asyncio.FIRST_COMPLETED)
+            if not reading.done():
+                break
+            done, reading = reading, None
+            # Events taken after the ACK arrived are not early: only those
+            # read while the send is pending count toward the limit.
+            pending = not sending.done()
+            batch, failed = [], False
+            try:
+                batch.append(done.result())
+                # Take everything already queued. One read task per
+                # notification needs several loop turns, so a burst would
+                # fill the client's 64-slot queue before the ACK is read.
+                while True:
+                    try:
+                        batch.append(await _next_notification(client, 0))
+                    except TimeoutError:
+                        break
+            except (ConnectionError, OSError, EOFError, WireError):
+                # With no read timeout, TimeoutError (an OSError) can only be
+                # the client's stored frame timeout. The client resolves the
+                # in-flight send when its connection fails; that result, ACK
+                # or failure, is what the caller knows.
+                failed = True
+            for envelope in batch:
+                if not _matches(envelope.get("params") or {}, subscription_id, session_id):
+                    continue
+                if envelope.get("method") == EVENT and pending:
+                    events += 1
+                    if events > _EARLY_EVENTS:
+                        overflow = True
+                        continue
+                early.append(envelope)
+            if failed:
+                break
+        return await sending, early, overflow
+    finally:
+        # A pending read consumed nothing; cancelling it loses no notification.
+        if reading is not None and not reading.done():
+            reading.cancel()
+            await asyncio.gather(reading, return_exceptions=True)
 
 
 async def _lookup_run(args, client):
@@ -528,6 +782,24 @@ async def _send_run(args, client):
     subscribed = False
     send_attempted = False
     ack_known = False
+    sending = None
+
+    def recover_ack():
+        """Print an ACK the send task holds but the caller had not reached.
+
+        An interrupt or failure can land after the send returned and before
+        the drain handed its result back. The prompt was accepted then.
+        """
+        nonlocal ack_known
+        if (ack_known or sending is None or not sending.done() or sending.cancelled()
+                or sending.exception() is not None):
+            return
+        try:
+            payload = _ack_payload(sending.result())
+        except ValueError:
+            return
+        _emit({"type": "ack", "ack": payload})
+        ack_known = True
 
     async def subscribe():
         nonlocal subscription_id, subscribed
@@ -552,7 +824,7 @@ async def _send_run(args, client):
             pass
 
     try:
-        if not args.wait:
+        if not (args.wait or args.stream):
             send_attempted = True
             raw = await _call_within(client, "chat.send_text", {
                 **dest, "text": args.text,
@@ -578,13 +850,25 @@ async def _send_run(args, client):
                        "detail": str(exc) or type(exc).__name__})
                 return 1
         send_attempted = True
-        raw_ack = await _call_within(client, "chat.send_text", {
-            **dest, "text": args.text,
-            "output_modality": args.output_modality, "device": args.device}, deadline)
+        send_params = {**dest, "text": args.text,
+                       "output_modality": args.output_modality, "device": args.device}
+        if owned:
+            raw_ack = await _call_within(client, "chat.send_text", send_params, deadline)
+            early, overflow = [], False
+        else:
+            sending = asyncio.ensure_future(
+                _call_within(client, "chat.send_text", send_params, deadline))
+            raw_ack, early, overflow = await _send_draining(
+                client, sending, subscription_id, session_id)
         ack_known = True
         # Print the ack before any later subscription: known acceptance
         # must survive an interrupted subscribe on a first turn.
         _emit({"type": "ack", "ack": _ack_payload(raw_ack)})
+        if overflow:
+            _emit({"type": "error", "error": "terminated", "reason": "slow_consumer",
+                   "detail": "more chat events arrived before the acknowledgement "
+                             "than the client holds"})
+            return 1
         turn.acknowledge(raw_ack)
         user_ids = set()
         inner = _ack_payload(raw_ack)
@@ -599,38 +883,88 @@ async def _send_run(args, client):
                 _emit({"type": "error", "error": "subscribe_failed",
                        "detail": str(exc) or type(exc).__name__})
                 return 1
-        while True:
+        tracker = _Tracker(turn, owned=owned, user_ids=user_ids)
+
+        # Quiet time counts from the last output write too: a stalled stdout
+        # write can outlast the quiet period while events wait in the socket.
+        quiet_floor = 0.0
+
+        def finish(*, closed=False):
+            """Print the result if the turn is over; return its exit code or None."""
             now = time.monotonic()
+            # Shift the clock so that quiet is measured from the later of the
+            # last turn activity and the last output write.
+            now -= max(0.0, quiet_floor - turn.last_activity)
             routed_ids = _routed_ids(turn, owned=owned)
+            if closed and not turn.task_finished:
+                # After an ordered close no quiet period can follow.
+                return None
+            if tracker.withheld & routed_ids and _is_complete(
+                    turn, owned=owned, now=now, routed_ids=routed_ids, require_text=False):
+                # Never present the tail of a message as the whole reply.
+                _emit({"type": "error", "error": "incomplete",
+                       "detail": "assistant text began before the subscription opened"})
+                return 1
             if _is_complete(turn, owned=owned, now=now, routed_ids=routed_ids):
                 _emit({"type": "reply",
                        "reply": _bound_text(turn, owned=owned, routed_ids=routed_ids),
                        "message_ids": [reply.message_id for reply in turn.replies.values()
                                        if reply.message_id in routed_ids]})
                 return 0
+            return None
+
+        while True:
+            now = time.monotonic()
             remaining = deadline - now
             if remaining <= 0:
-                _emit({"type": "error", "error": "timeout",
-                       "detail": "no correlated reply before the deadline"})
+                record = {"type": "error", "error": "timeout",
+                          "detail": "no correlated reply before the deadline"}
+                if owned:
+                    # The reply may have finished before the subscription opened.
+                    record["gap"] = True
+                _emit(record)
                 return 1
-            # Wake at the quiet-period boundary even without new events.
-            quiet_at = turn.last_activity + REPLY_QUIET_S
-            wait_s = min(remaining, max(0.05, quiet_at - now)) if turn.replies else remaining
-            try:
-                envelope = await _next_notification(client, wait_s)
-            except TimeoutError:
-                continue
+            # Apply every event held before the ACK first: a later held row
+            # can still correct text that already looks complete.
+            if early:
+                envelope = early.pop(0)
+            else:
+                code = finish()
+                if code is not None:
+                    return code
+                # Wake at the quiet-period boundary even without new events.
+                quiet_at = max(turn.last_activity, quiet_floor) + REPLY_QUIET_S
+                wait_s = min(remaining, max(0.05, quiet_at - now)) if turn.replies else remaining
+                try:
+                    envelope = await _next_notification(client, wait_s)
+                except TimeoutError:
+                    continue
             note = envelope.get("params") or {}
             if not _matches(note, subscription_id, session_id):
                 continue
             method = envelope.get("method")
             if method == TERMINATED:
-                _emit({"type": "error", "error": "terminated",
+                # An ordered close follows every event; a finished turn stands.
+                if note.get("reason") == "closed" and not early:
+                    code = finish(closed=True)
+                    if code is not None:
+                        return code
+                _emit({"type": "error", "error": "terminated", "reason": note.get("reason"),
                        "detail": str(note.get("reason") or "subscription terminated")})
                 return 1
             if method == EVENT:
-                _feed(turn, note["event"], owned=owned, user_ids=user_ids)
+                updates, conflict = tracker.feed(note["event"])
+                if args.stream and updates:
+                    for record in updates:
+                        _emit(record)
+                    quiet_floor = time.monotonic()
+                if conflict is not None:
+                    _emit({"type": "error", "error": "attribution_conflict",
+                           "message_id": conflict,
+                           "detail": "a later event linked the reply to another message"})
+                    return 1
     except asyncio.CancelledError:
+        recover_ack()
         if send_attempted and not ack_known:
             _emit({"type": "error", "error": "outcome_unknown",
                    "detail": "send acknowledgement was lost; the send was not repeated"})
@@ -639,6 +973,7 @@ async def _send_run(args, client):
                    "detail": "interrupted; the send was not repeated"})
         return 130
     except KeyboardInterrupt:
+        recover_ack()
         if send_attempted and not ack_known:
             _emit({"type": "error", "error": "outcome_unknown",
                    "detail": "send acknowledgement was lost; the send was not repeated"})
@@ -647,6 +982,7 @@ async def _send_run(args, client):
                    "detail": "interrupted; the send was not repeated"})
         return 130
     except TimeoutError:
+        recover_ack()
         if send_attempted and not ack_known:
             _emit({"type": "error", "error": "outcome_unknown",
                    "detail": "send acknowledgement was lost; the send was not repeated"})
@@ -654,7 +990,9 @@ async def _send_run(args, client):
             _emit({"type": "error", "error": "timeout",
                    "detail": "operation exceeded its deadline"})
         return 1
-    except (ConnectionError, OSError) as exc:
+    except (ConnectionError, OSError, EOFError) as exc:
+        # EOFError: the broker closed the control socket cleanly.
+        recover_ack()
         if send_attempted and not ack_known:
             _emit({"type": "error", "error": "outcome_unknown",
                    "detail": "send acknowledgement was lost; the send was not repeated"})
@@ -672,10 +1010,26 @@ async def _send_run(args, client):
         else:
             _emit({"type": "error", "error": "rpc_error", "detail": str(exc)})
         return 1
+    except WireError as exc:
+        # A full local notification queue (a stalled stdout reader) or a bad
+        # frame closes the broker connection. It is not an invalid ACK.
+        recover_ack()
+        if send_attempted and not ack_known:
+            _emit({"type": "error", "error": "outcome_unknown",
+                   "detail": "send acknowledgement was lost; the send was not repeated"})
+        else:
+            _emit({"type": "error", "error": "unavailable", "detail": str(exc)})
+        return 1
     except ValueError as exc:
         _emit({"type": "error", "error": "invalid_ack", "detail": str(exc)})
         return 1
     finally:
+        if sending is not None and not sending.done():
+            # The outcome is already reported as unknown; never leave the
+            # request running past this operation.
+            sending.cancel()
+        if sending is not None:
+            await asyncio.gather(sending, return_exceptions=True)
         await unsubscribe()
 
 
@@ -705,6 +1059,8 @@ def add_parsers(sdk_subparsers):
     send.add_argument("--text", required=True, help="Text to send")
     send.add_argument("--wait", action="store_true",
                       help="Wait for the correlated reply")
+    send.add_argument("--stream", action="store_true",
+                      help="Print correlated reply updates while waiting (implies --wait)")
     send.add_argument("--timeout", type=float, default=60,
                       help="Whole-operation deadline in seconds (default 60)")
     send.add_argument("--output-modality", choices=("text", "voice"),

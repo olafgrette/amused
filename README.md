@@ -44,7 +44,7 @@ amused sdk chat send --session "$(cat /proc/sys/kernel/random/uuid)" \
     --text 'Reply with hello.' --wait --timeout 60
 ```
 
-The last command sends one user message into a fresh Muse side chat. It prints the send acknowledgement and the correlated answer as separate JSON lines. A timeout or disconnect can leave a submitted message in the chat. Inspect the acknowledgement before deciding whether to send again.
+The last command sends one user message into a fresh Muse side chat. It prints the send acknowledgement and the correlated answer as separate JSON lines. A timeout or disconnect can leave a submitted message in the chat. Inspect the acknowledgement before deciding whether to send again. Use `--main` instead of `--session` for the main chat. Replace `--wait` with `--stream` to also print each reply update while Muse writes. An update names the assistant message and carries its full `text` first, then `append` while the text grows. [Chat turns](DESIGN.md#chat-turns)
 
 For a device-readable file on the Muse VM, the following calls are equivalent. Each downloads to a new local file. The client checks the terminal result and byte count before publishing the file.
 

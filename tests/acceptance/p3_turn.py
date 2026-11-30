@@ -42,7 +42,8 @@ PROMPT_TEMPLATE = (
 ERROR_KINDS = frozenset({
     "cli_failed", "socket_missing", "permission_denied", "connection_refused",
     "lookup_failed", "subscribe_failed", "timeout", "unavailable", "terminated",
-    "outcome_unknown", "interrupted", "rpc_error", "invalid_ack",
+    "outcome_unknown", "interrupted", "rpc_error", "invalid_ack", "incomplete",
+    "attribution_conflict",
 })
 
 
