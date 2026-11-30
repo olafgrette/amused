@@ -556,6 +556,71 @@ async def _call_within(client, method, params, deadline):
     return await asyncio.wait_for(client.call(method, params), remaining)
 
 
+_EARLY_EVENTS = 64
+
+
+async def _send_draining(client, sending, subscription_id, session_id):
+    """Read this subscription's notifications while ``sending`` runs.
+
+    The RPC client queues at most 64 notifications, and a full queue closes
+    the connection. A busy shared chat can deliver more than that before
+    Muse acknowledges the send, which would lose an acknowledgement Muse
+    already gave. Hold up to 64 events here instead. Beyond that the caller
+    reports a slow consumer after the acknowledgement, as the Rust client does.
+    The read and the send are awaited together, so the acknowledgement is
+    returned as soon as it arrives.
+    Returns ``(raw_ack, early_notifications, overflow)``.
+    """
+    early, events, overflow, reading = [], 0, False, None
+    try:
+        # Let the send start before reading. A failure while reading must
+        # follow the dispatched request, as it did without this drain.
+        await asyncio.sleep(0)
+        while not sending.done():
+            reading = asyncio.ensure_future(_next_notification(client, None))
+            await asyncio.wait({sending, reading}, return_when=asyncio.FIRST_COMPLETED)
+            if not reading.done():
+                break
+            done, reading = reading, None
+            # Events taken after the ACK arrived are not early: only those
+            # read while the send is pending count toward the limit.
+            pending = not sending.done()
+            batch, failed = [], False
+            try:
+                batch.append(done.result())
+                # Take everything already queued. One read task per
+                # notification needs several loop turns, so a burst would
+                # fill the client's 64-slot queue before the ACK is read.
+                while True:
+                    try:
+                        batch.append(await _next_notification(client, 0))
+                    except TimeoutError:
+                        break
+            except (ConnectionError, OSError, EOFError, WireError):
+                # With no read timeout, TimeoutError (an OSError) can only be
+                # the client's stored frame timeout. The client resolves the
+                # in-flight send when its connection fails; that result, ACK
+                # or failure, is what the caller knows.
+                failed = True
+            for envelope in batch:
+                if not _matches(envelope.get("params") or {}, subscription_id, session_id):
+                    continue
+                if envelope.get("method") == EVENT and pending:
+                    events += 1
+                    if events > _EARLY_EVENTS:
+                        overflow = True
+                        continue
+                early.append(envelope)
+            if failed:
+                break
+        return await sending, early, overflow
+    finally:
+        # A pending read consumed nothing; cancelling it loses no notification.
+        if reading is not None and not reading.done():
+            reading.cancel()
+            await asyncio.gather(reading, return_exceptions=True)
+
+
 async def _lookup_run(args, client):
     try:
         result = await client.call("chat.lookup", _destination_params(args))
@@ -635,6 +700,24 @@ async def _send_run(args, client):
     subscribed = False
     send_attempted = False
     ack_known = False
+    sending = None
+
+    def recover_ack():
+        """Print an ACK the send task holds but the caller had not reached.
+
+        An interrupt or failure can land after the send returned and before
+        the drain handed its result back. The prompt was accepted then.
+        """
+        nonlocal ack_known
+        if (ack_known or sending is None or not sending.done() or sending.cancelled()
+                or sending.exception() is not None):
+            return
+        try:
+            payload = _ack_payload(sending.result())
+        except ValueError:
+            return
+        _emit({"type": "ack", "ack": payload})
+        ack_known = True
 
     async def subscribe():
         nonlocal subscription_id, subscribed
@@ -685,13 +768,25 @@ async def _send_run(args, client):
                        "detail": str(exc) or type(exc).__name__})
                 return 1
         send_attempted = True
-        raw_ack = await _call_within(client, "chat.send_text", {
-            **dest, "text": args.text,
-            "output_modality": args.output_modality, "device": args.device}, deadline)
+        send_params = {**dest, "text": args.text,
+                       "output_modality": args.output_modality, "device": args.device}
+        if owned:
+            raw_ack = await _call_within(client, "chat.send_text", send_params, deadline)
+            early, overflow = [], False
+        else:
+            sending = asyncio.ensure_future(
+                _call_within(client, "chat.send_text", send_params, deadline))
+            raw_ack, early, overflow = await _send_draining(
+                client, sending, subscription_id, session_id)
         ack_known = True
         # Print the ack before any later subscription: known acceptance
         # must survive an interrupted subscribe on a first turn.
         _emit({"type": "ack", "ack": _ack_payload(raw_ack)})
+        if overflow:
+            _emit({"type": "error", "error": "terminated", "reason": "slow_consumer",
+                   "detail": "more chat events arrived before the acknowledgement "
+                             "than the client holds"})
+            return 1
         turn.acknowledge(raw_ack)
         user_ids = set()
         inner = _ack_payload(raw_ack)
@@ -710,7 +805,9 @@ async def _send_run(args, client):
         while True:
             now = time.monotonic()
             routed_ids = _routed_ids(turn, owned=owned)
-            if _is_complete(turn, owned=owned, now=now, routed_ids=routed_ids):
+            # Apply every event held before the ACK first: a later held row
+            # can still correct text that already looks complete.
+            if not early and _is_complete(turn, owned=owned, now=now, routed_ids=routed_ids):
                 if tracker.withheld & routed_ids:
                     # Never present the tail of a message as the whole reply.
                     _emit({"type": "error", "error": "incomplete",
@@ -730,13 +827,16 @@ async def _send_run(args, client):
                     record["gap"] = True
                 _emit(record)
                 return 1
-            # Wake at the quiet-period boundary even without new events.
-            quiet_at = turn.last_activity + REPLY_QUIET_S
-            wait_s = min(remaining, max(0.05, quiet_at - now)) if turn.replies else remaining
-            try:
-                envelope = await _next_notification(client, wait_s)
-            except TimeoutError:
-                continue
+            if early:
+                envelope = early.pop(0)
+            else:
+                # Wake at the quiet-period boundary even without new events.
+                quiet_at = turn.last_activity + REPLY_QUIET_S
+                wait_s = min(remaining, max(0.05, quiet_at - now)) if turn.replies else remaining
+                try:
+                    envelope = await _next_notification(client, wait_s)
+                except TimeoutError:
+                    continue
             note = envelope.get("params") or {}
             if not _matches(note, subscription_id, session_id):
                 continue
@@ -756,6 +856,7 @@ async def _send_run(args, client):
                            "detail": "a later event linked the reply to another message"})
                     return 1
     except asyncio.CancelledError:
+        recover_ack()
         if send_attempted and not ack_known:
             _emit({"type": "error", "error": "outcome_unknown",
                    "detail": "send acknowledgement was lost; the send was not repeated"})
@@ -764,6 +865,7 @@ async def _send_run(args, client):
                    "detail": "interrupted; the send was not repeated"})
         return 130
     except KeyboardInterrupt:
+        recover_ack()
         if send_attempted and not ack_known:
             _emit({"type": "error", "error": "outcome_unknown",
                    "detail": "send acknowledgement was lost; the send was not repeated"})
@@ -772,6 +874,7 @@ async def _send_run(args, client):
                    "detail": "interrupted; the send was not repeated"})
         return 130
     except TimeoutError:
+        recover_ack()
         if send_attempted and not ack_known:
             _emit({"type": "error", "error": "outcome_unknown",
                    "detail": "send acknowledgement was lost; the send was not repeated"})
@@ -779,7 +882,9 @@ async def _send_run(args, client):
             _emit({"type": "error", "error": "timeout",
                    "detail": "operation exceeded its deadline"})
         return 1
-    except (ConnectionError, OSError) as exc:
+    except (ConnectionError, OSError, EOFError) as exc:
+        # EOFError: the broker closed the control socket cleanly.
+        recover_ack()
         if send_attempted and not ack_known:
             _emit({"type": "error", "error": "outcome_unknown",
                    "detail": "send acknowledgement was lost; the send was not repeated"})
@@ -800,6 +905,7 @@ async def _send_run(args, client):
     except WireError as exc:
         # A full local notification queue (a stalled stdout reader) or a bad
         # frame closes the broker connection. It is not an invalid ACK.
+        recover_ack()
         if send_attempted and not ack_known:
             _emit({"type": "error", "error": "outcome_unknown",
                    "detail": "send acknowledgement was lost; the send was not repeated"})
@@ -810,6 +916,12 @@ async def _send_run(args, client):
         _emit({"type": "error", "error": "invalid_ack", "detail": str(exc)})
         return 1
     finally:
+        if sending is not None and not sending.done():
+            # The outcome is already reported as unknown; never leave the
+            # request running past this operation.
+            sending.cancel()
+        if sending is not None:
+            await asyncio.gather(sending, return_exceptions=True)
         await unsubscribe()
 
 

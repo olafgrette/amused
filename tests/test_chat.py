@@ -293,6 +293,72 @@ class FakeClient:
         return [p for name, p in self.calls if name == method]
 
 
+class SlowAckClient(FakeClient):
+    """Muse acknowledges only after every queued notification was read."""
+
+    async def call(self, method, params):
+        if method == "chat.send_text":
+            while self.notifications:
+                await asyncio.sleep(0)
+        return await super().call(method, params)
+
+
+class ClosingClient(FakeClient):
+    """The broker closes the socket while the send is in flight."""
+
+    def __init__(self, *args, ack_first, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.ack_first = ack_first
+        self.closed = asyncio.Event()
+
+    async def call(self, method, params):
+        if method == "chat.send_text":
+            await self.closed.wait()
+            if not self.ack_first:
+                self.calls.append((method, dict(params)))
+                raise EOFError("control socket closed")
+        return await super().call(method, params)
+
+    async def next_notification(self, timeout=_DEFAULT_TIMEOUT):
+        if self.notifications:
+            return self.notifications.pop(0)
+        self.closed.set()
+        raise EOFError("control socket closed")
+
+
+class StalledFrameClient(FakeClient):
+    """A stalled frame leaves a stored timeout that re-raises without yielding."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.raised = 0
+
+    async def call(self, method, params):
+        if method == "chat.send_text":
+            self.calls.append((method, dict(params)))
+            await asyncio.sleep(0.2)
+            raise RpcError(-32000, "control frame timed out",
+                           {"kind": "outcome_unknown", "sent": "unknown"})
+        return await super().call(method, params)
+
+    async def next_notification(self, timeout=_DEFAULT_TIMEOUT):
+        if self.notifications:
+            return self.notifications.pop(0)
+        self.raised += 1
+        if self.raised > 1000:
+            raise AssertionError("the drain spun without yielding to the send")
+        raise TimeoutError("partial frame timed out")
+
+
+class SlowSendClient(FakeClient):
+    """Muse acknowledges 20 ms after the send; no events follow."""
+
+    async def call(self, method, params):
+        if method == "chat.send_text":
+            await asyncio.sleep(0.02)
+        return await super().call(method, params)
+
+
 def env(method, session="S1", sub="sub-1", **extra):
     params = {"subscription_id": sub, "session_id": session,
               "main": session is None}
@@ -742,6 +808,94 @@ class CliTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(lines[0]["type"], "ack")
         self.assertEqual(lines[-1]["error"], "unavailable")
         self.assertEqual(client.count("chat.send_text"), 1)
+
+    async def test_events_before_a_slow_ack_are_held_and_applied_in_order(self):
+        rows = [
+            user_note(),
+            sdk_event("delta.message_start", "A1"),
+            sdk_event("delta.text_append", "A1", parent="A1", text="Four."),
+            sdk_event("delta.message_done", "A1"),
+            sdk_event("task.status", status="completed"),
+        ]
+        client = SlowAckClient(notifications=[
+            ready(session=None), *[event(item, session=None) for item in rows]])
+        code, lines = await self.run_cli(client, send_args(
+            "--main", "--text", "hi", "--wait", "--timeout", "5"))
+        self.assertEqual(code, 0)
+        self.assertEqual(lines[-1]["reply"], "Four.")
+
+    async def test_early_event_overflow_keeps_the_ack_and_never_resends(self):
+        busy = [event(sdk_event("agent.status", seq=seq, activity_code="working"), session=None)
+                for seq in range(1, 71)]
+        client = SlowAckClient(notifications=[ready(session=None), *busy])
+        code, lines = await self.run_cli(client, send_args(
+            "--main", "--text", "hi", "--stream", "--timeout", "5"))
+        self.assertEqual(code, 1)
+        self.assertEqual(lines[0], {"type": "ack", "ack": ack_for(None)})
+        self.assertEqual((lines[-1]["error"], lines[-1]["reason"]),
+                         ("terminated", "slow_consumer"))
+        self.assertEqual(client.count("chat.send_text"), 1)
+
+    async def test_close_during_the_send_reports_outcome_unknown(self):
+        client = ClosingClient(notifications=[ready(session=None)], ack_first=False)
+        code, lines = await self.run_cli(client, send_args(
+            "--main", "--text", "hi", "--stream", "--timeout", "5"))
+        self.assertEqual(code, 1)
+        self.assertEqual([line["type"] for line in lines], ["error"])
+        self.assertEqual(lines[0]["error"], "outcome_unknown")
+        self.assertEqual(client.count("chat.send_text"), 1)
+
+    async def test_close_right_after_the_ack_keeps_the_ack(self):
+        client = ClosingClient(notifications=[ready(session=None)], ack_first=True)
+        code, lines = await self.run_cli(client, send_args(
+            "--main", "--text", "hi", "--stream", "--timeout", "5"))
+        self.assertEqual(code, 1)
+        self.assertEqual(lines[0], {"type": "ack", "ack": ack_for(None)})
+        self.assertEqual(lines[-1]["error"], "unavailable")
+        self.assertEqual(client.count("chat.send_text"), 1)
+
+    async def test_a_stored_frame_timeout_does_not_spin_the_drain(self):
+        client = StalledFrameClient(notifications=[ready(session=None)])
+        code, lines = await self.run_cli(client, send_args(
+            "--main", "--text", "hi", "--wait", "--timeout", "5"))
+        self.assertEqual(code, 1)
+        self.assertEqual(lines[-1]["error"], "outcome_unknown")
+        self.assertLess(client.raised, 20)
+        self.assertEqual(client.count("chat.send_text"), 1)
+
+    async def test_interrupt_right_after_the_ack_keeps_the_ack(self):
+        client = SlowSendClient(notifications=[ready(session=None)])
+        args = send_args("--main", "--text", "hi", "--stream", "--timeout", "5")
+        out = io.StringIO()
+        with redirect_stdout(out):
+            task = asyncio.create_task(args.sdk_run(args, client))
+            while not client.count("chat.send_text"):
+                await asyncio.sleep(0.001)
+            # The ACK returned 10 ms ago; the interrupt must not hide it.
+            await asyncio.sleep(0.01)
+            task.cancel()
+            code = await task
+        lines = [json.loads(x) for x in out.getvalue().splitlines() if x.strip()]
+        self.assertEqual(code, 130)
+        self.assertEqual(lines[0], {"type": "ack", "ack": ack_for(None)})
+        self.assertEqual(lines[-1]["error"], "interrupted")
+        self.assertEqual(client.count("chat.send_text"), 1)
+
+    async def test_held_events_all_apply_before_completion(self):
+        rows = [
+            user_note(),
+            sdk_event("delta.message_start", "A1"),
+            sdk_event("delta.text_append", "A1", parent="A1", text="Hello"),
+            sdk_event("delta.message_done", "A1"),
+            sdk_event("task.status", status="completed"),
+            sdk_event("message.assistant", "A1", parent="U1", display_text="Hello there."),
+        ]
+        client = SlowAckClient(notifications=[
+            ready(session=None), *[event(item, session=None) for item in rows]])
+        code, lines = await self.run_cli(client, send_args(
+            "--main", "--text", "hi", "--wait", "--timeout", "5"))
+        self.assertEqual(code, 0)
+        self.assertEqual(lines[-1]["reply"], "Hello there.")
 
     async def test_no_wait_main_ack_only(self):
         client = FakeClient()
