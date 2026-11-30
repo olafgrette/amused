@@ -10,7 +10,10 @@ its reply is an explicit ``chat.terminated`` notification.
 
 CLI NDJSON on stdout: ``{"type":"ack","ack":{...}}`` (the unwrapped raw
 acknowledgement), ``{"type":"reply","reply":...,"message_ids":[...]}``,
-``{"type":"error","error":...,"detail":...}``.
+``{"type":"error","error":...,"detail":...}``. A ``terminated`` error adds
+the broker's ``reason``; a ``timeout`` on a side chat the turn created adds
+``"gap": true``. ``incomplete`` and ``attribution_conflict`` follow the
+rules in DESIGN.md#chat-turns.
 """
 
 from __future__ import annotations
@@ -21,7 +24,7 @@ import re
 import time
 
 from musegadget.link_client import HttpStreamError, RequestRejected, acknowledgement
-from musegadget.muse_turn import MuseTurn, ReplayScope, REPLY_QUIET_S
+from musegadget.muse_turn import MuseTurn, ReplayScope, Reply, REPLY_QUIET_S, transcript_text
 
 from .broker import RpcError
 
@@ -428,6 +431,70 @@ def _bound_text(turn, *, owned, routed_ids=None):
     return "\n\n".join(texts)
 
 
+_MESSAGE_EVENTS = ("delta.message_start", "delta.text_append",
+                   "delta.message_done", "message.assistant")
+
+
+def _has_full_text(payload, message_id):
+    """Whether this payload replaces a message's text with display-ready full text.
+
+    A draft saved row (``display_text_ready: false``) can hold a partial
+    text, so it never proves that a withheld message is whole.
+    """
+    if payload.get("display_text_ready") is False:
+        return False
+    transcript = payload.get("transcript")
+    return (isinstance(payload.get("display_text"), str) or isinstance(transcript, str)
+            or bool(transcript_text(transcript, message_id))
+            or isinstance(payload.get("content"), str))
+
+
+class _Tracker:
+    """Gap and attribution state of one turn's messages, around MuseTurn.
+
+    On a side chat the turn created, a message whose first event is not
+    its start began before the subscription opened. It stays withheld
+    until a full-text replacement. An attributed message whose later event
+    names another parent was never this turn's: MuseTurn ignores that
+    event, so the tracker reports the conflict.
+    """
+
+    def __init__(self, turn, *, owned, user_ids):
+        self.turn = turn
+        self.owned = owned
+        self.user_ids = set(user_ids)
+        self.withheld = set()
+
+    def feed(self, event):
+        """Feed one event; return the ID of a contradicted message, if any."""
+        name = event.get("event") if isinstance(event, dict) else None
+        payload = event.get("payload") if isinstance(event, dict) else None
+        if name not in _MESSAGE_EVENTS or not isinstance(payload, dict):
+            _feed(self.turn, event, owned=self.owned, user_ids=self.user_ids)
+            return None
+        message_id = payload.get("message_id") or event.get("message_id") or payload.get("id")
+        parent = payload.get("reply_to_message_id") or payload.get("parent_message_id")
+        session = payload.get("session_id") or event.get("session_id")
+        # Match MuseTurn's own filter: an owned chat drops events without its session.
+        ours = (session == self.turn.session_id if self.owned
+                else not (session and self.turn.session_id and session != self.turn.session_id))
+        routed = _routed_ids(self.turn, owned=self.owned)
+        if (ours and isinstance(message_id, str) and message_id in routed
+                and payload.get("role") != "user" and isinstance(parent, str) and parent
+                and parent != message_id and parent not in self.user_ids
+                and parent not in self.turn.replies):
+            return message_id
+        known = set(self.turn.replies)
+        for item in _feed(self.turn, event, owned=self.owned, user_ids=self.user_ids):
+            if not isinstance(item, Reply):
+                continue
+            if self.owned and item.message_id not in known and name != "delta.message_start":
+                self.withheld.add(item.message_id)
+            if name != "delta.text_append" and _has_full_text(payload, item.message_id):
+                self.withheld.discard(item.message_id)
+        return None
+
+
 def _is_complete(turn, *, owned, now, routed_ids=None):
     if owned:
         return bool(_bound_text(turn, owned=True)) and (
@@ -599,10 +666,16 @@ async def _send_run(args, client):
                 _emit({"type": "error", "error": "subscribe_failed",
                        "detail": str(exc) or type(exc).__name__})
                 return 1
+        tracker = _Tracker(turn, owned=owned, user_ids=user_ids)
         while True:
             now = time.monotonic()
             routed_ids = _routed_ids(turn, owned=owned)
             if _is_complete(turn, owned=owned, now=now, routed_ids=routed_ids):
+                if tracker.withheld & routed_ids:
+                    # Never present the tail of a message as the whole reply.
+                    _emit({"type": "error", "error": "incomplete",
+                           "detail": "assistant text began before the subscription opened"})
+                    return 1
                 _emit({"type": "reply",
                        "reply": _bound_text(turn, owned=owned, routed_ids=routed_ids),
                        "message_ids": [reply.message_id for reply in turn.replies.values()
@@ -610,8 +683,12 @@ async def _send_run(args, client):
                 return 0
             remaining = deadline - now
             if remaining <= 0:
-                _emit({"type": "error", "error": "timeout",
-                       "detail": "no correlated reply before the deadline"})
+                record = {"type": "error", "error": "timeout",
+                          "detail": "no correlated reply before the deadline"}
+                if owned:
+                    # The reply may have finished before the subscription opened.
+                    record["gap"] = True
+                _emit(record)
                 return 1
             # Wake at the quiet-period boundary even without new events.
             quiet_at = turn.last_activity + REPLY_QUIET_S
@@ -625,11 +702,16 @@ async def _send_run(args, client):
                 continue
             method = envelope.get("method")
             if method == TERMINATED:
-                _emit({"type": "error", "error": "terminated",
+                _emit({"type": "error", "error": "terminated", "reason": note.get("reason"),
                        "detail": str(note.get("reason") or "subscription terminated")})
                 return 1
             if method == EVENT:
-                _feed(turn, note["event"], owned=owned, user_ids=user_ids)
+                conflict = tracker.feed(note["event"])
+                if conflict is not None:
+                    _emit({"type": "error", "error": "attribution_conflict",
+                           "message_id": conflict,
+                           "detail": "a later event linked the reply to another message"})
+                    return 1
     except asyncio.CancelledError:
         if send_attempted and not ack_known:
             _emit({"type": "error", "error": "outcome_unknown",
