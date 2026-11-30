@@ -13,7 +13,10 @@ acknowledgement), ``{"type":"reply","reply":...,"message_ids":[...]}``,
 ``{"type":"error","error":...,"detail":...}``. A ``terminated`` error adds
 the broker's ``reason``; a ``timeout`` on a side chat the turn created adds
 ``"gap": true``. ``incomplete`` and ``attribution_conflict`` follow the
-rules in DESIGN.md#chat-turns.
+rules in DESIGN.md#chat-turns. ``send --stream`` adds, between the ack and
+the result, ``{"type":"update","message_id":...,"rev":N,"state":...,
+"bound":...}`` with ``text`` on a message's first line and ``append`` while
+its text only grows.
 """
 
 from __future__ import annotations
@@ -27,6 +30,7 @@ from musegadget.link_client import HttpStreamError, RequestRejected, acknowledge
 from musegadget.muse_turn import MuseTurn, ReplayScope, Reply, REPLY_QUIET_S, transcript_text
 
 from .broker import RpcError
+from .wire import WireError
 
 OPERATIONS = frozenset({
     "chat.lookup",
@@ -464,14 +468,20 @@ class _Tracker:
         self.owned = owned
         self.user_ids = set(user_ids)
         self.withheld = set()
+        self.final = set()
+        self.shown = {}
 
     def feed(self, event):
-        """Feed one event; return the ID of a contradicted message, if any."""
+        """Feed one event; return ``(updates, conflict)``.
+
+        ``updates`` are the update records of messages this event changed.
+        ``conflict`` is the ID of a contradicted message, or None.
+        """
         name = event.get("event") if isinstance(event, dict) else None
         payload = event.get("payload") if isinstance(event, dict) else None
         if name not in _MESSAGE_EVENTS or not isinstance(payload, dict):
             _feed(self.turn, event, owned=self.owned, user_ids=self.user_ids)
-            return None
+            return [], None
         message_id = payload.get("message_id") or event.get("message_id") or payload.get("id")
         parent = payload.get("reply_to_message_id") or payload.get("parent_message_id")
         session = payload.get("session_id") or event.get("session_id")
@@ -483,8 +493,9 @@ class _Tracker:
                 and payload.get("role") != "user" and isinstance(parent, str) and parent
                 and parent != message_id and parent not in self.user_ids
                 and parent not in self.turn.replies):
-            return message_id
+            return [self._record(message_id, retracted=True)], message_id
         known = set(self.turn.replies)
+        changed = []
         for item in _feed(self.turn, event, owned=self.owned, user_ids=self.user_ids):
             if not isinstance(item, Reply):
                 continue
@@ -492,7 +503,36 @@ class _Tracker:
                 self.withheld.add(item.message_id)
             if name != "delta.text_append" and _has_full_text(payload, item.message_id):
                 self.withheld.discard(item.message_id)
-        return None
+                if name == "message.assistant" and payload.get("display_text_ready") is not False:
+                    self.final.add(item.message_id)
+            changed.append(item.message_id)
+        records = (self._record(mid) for mid in dict.fromkeys(changed))
+        return [record for record in records if record is not None], None
+
+    def _record(self, message_id, *, retracted=False):
+        """The next update record for a message, or None when nothing shown changed."""
+        reply = self.turn.replies.get(message_id)
+        if retracted:
+            text, state = "", "retracted"
+        elif message_id in self.withheld:
+            text, state = "", "withheld"
+        else:
+            text = reply.text
+            state = ("final" if message_id in self.final
+                     else "done" if reply.done else "streaming")
+        bound = self.owned or bool(reply is not None and reply.bound)
+        last = self.shown.get(message_id)
+        if last is not None and last[1:] == (text, state, bound):
+            return None
+        rev = 1 if last is None else last[0] + 1
+        self.shown[message_id] = (rev, text, state, bound)
+        record = {"type": "update", "message_id": message_id, "rev": rev,
+                  "state": state, "bound": bound}
+        if last is not None and text.startswith(last[1]):
+            record["append"] = text[len(last[1]):]
+        else:
+            record["text"] = text
+        return record
 
 
 def _is_complete(turn, *, owned, now, routed_ids=None):
@@ -619,7 +659,7 @@ async def _send_run(args, client):
             pass
 
     try:
-        if not args.wait:
+        if not (args.wait or args.stream):
             send_attempted = True
             raw = await _call_within(client, "chat.send_text", {
                 **dest, "text": args.text,
@@ -706,7 +746,10 @@ async def _send_run(args, client):
                        "detail": str(note.get("reason") or "subscription terminated")})
                 return 1
             if method == EVENT:
-                conflict = tracker.feed(note["event"])
+                updates, conflict = tracker.feed(note["event"])
+                if args.stream:
+                    for record in updates:
+                        _emit(record)
                 if conflict is not None:
                     _emit({"type": "error", "error": "attribution_conflict",
                            "message_id": conflict,
@@ -754,6 +797,15 @@ async def _send_run(args, client):
         else:
             _emit({"type": "error", "error": "rpc_error", "detail": str(exc)})
         return 1
+    except WireError as exc:
+        # A full local notification queue (a stalled stdout reader) or a bad
+        # frame closes the broker connection. It is not an invalid ACK.
+        if send_attempted and not ack_known:
+            _emit({"type": "error", "error": "outcome_unknown",
+                   "detail": "send acknowledgement was lost; the send was not repeated"})
+        else:
+            _emit({"type": "error", "error": "unavailable", "detail": str(exc)})
+        return 1
     except ValueError as exc:
         _emit({"type": "error", "error": "invalid_ack", "detail": str(exc)})
         return 1
@@ -787,6 +839,8 @@ def add_parsers(sdk_subparsers):
     send.add_argument("--text", required=True, help="Text to send")
     send.add_argument("--wait", action="store_true",
                       help="Wait for the correlated reply")
+    send.add_argument("--stream", action="store_true",
+                      help="Print correlated reply updates while waiting (implies --wait)")
     send.add_argument("--timeout", type=float, default=60,
                       help="Whole-operation deadline in seconds (default 60)")
     send.add_argument("--output-modality", choices=("text", "voice"),

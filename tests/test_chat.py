@@ -18,6 +18,7 @@ from musegadget.link_client import HttpStreamError, SideChat
 
 from amused import chat
 from amused.broker import RpcError
+from amused.wire import WireError
 import p3_turn
 
 _DEFAULT_TIMEOUT = object()
@@ -665,6 +666,81 @@ class CliTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(code, 1)
         self.assertEqual((lines[-1]["error"], lines[-1]["reason"]),
                          ("terminated", "slow_consumer"))
+        self.assertEqual(client.count("chat.send_text"), 1)
+
+    async def test_stream_prints_updates_between_ack_and_reply(self):
+        rows = [
+            user_note(),
+            sdk_event("delta.message_start", "A1"),
+            sdk_event("delta.text_append", "A1", parent="A1", text="Fo"),
+            sdk_event("delta.text_append", "A1", parent="A1", text="ur"),
+            sdk_event("delta.message_done", "A1", display_text="Four."),
+            sdk_event("task.status", status="completed"),
+        ]
+        client = FakeClient(notifications=[
+            ready(session=None), *[event(item, session=None) for item in rows]])
+        # --stream implies --wait.
+        code, lines = await self.run_cli(client, send_args(
+            "--main", "--text", "hi", "--stream", "--timeout", "5"))
+        self.assertEqual(code, 0)
+        self.assertEqual(lines[0], {"type": "ack", "ack": ack_for(None)})
+        update = {"type": "update", "message_id": "A1", "bound": False}
+        self.assertEqual(lines[1:-1], [
+            {**update, "rev": 1, "state": "streaming", "text": ""},
+            {**update, "rev": 2, "state": "streaming", "append": "Fo"},
+            {**update, "rev": 3, "state": "streaming", "append": "ur"},
+            {**update, "rev": 4, "state": "done", "append": "."},
+        ])
+        self.assertEqual(lines[-1], {"type": "reply", "reply": "Four.", "message_ids": ["A1"]})
+        self.assertEqual(client.count("chat.send_text"), 1)
+
+    async def test_stream_withholds_gap_text_until_a_full_replacement(self):
+        tail = [sdk_event("delta.text_append", "A1", parent="A1", session="S1", text=" sky."),
+                sdk_event("message.assistant", "A1", session="S1", display_text="Blue sky."),
+                done_event()]
+        client = FakeClient(False, [ready(), *[event(item) for item in tail]])
+        code, lines = await self.run_cli(client, send_args(
+            "--session", "S1", "--text", "hi", "--stream", "--timeout", "5"))
+        self.assertEqual(code, 0)
+        update = {"type": "update", "message_id": "A1", "bound": True}
+        self.assertEqual(lines[1:-1], [
+            {**update, "rev": 1, "state": "withheld", "text": ""},
+            {**update, "rev": 2, "state": "final", "append": "Blue sky."},
+        ])
+        self.assertEqual(lines[-1]["reply"], "Blue sky.")
+
+    async def test_stream_retracts_a_contradicted_message_before_the_error(self):
+        rows = [
+            user_note(),
+            sdk_event("delta.message_start", "A1"),
+            sdk_event("delta.text_append", "A1", parent="A1", text="theirs"),
+            sdk_event("message.assistant", "A1", parent="U-other", display_text="theirs"),
+        ]
+        client = FakeClient(notifications=[
+            ready(session=None), *[event(item, session=None) for item in rows]])
+        code, lines = await self.run_cli(client, send_args(
+            "--main", "--text", "hi", "--stream", "--timeout", "5"))
+        self.assertEqual(code, 1)
+        self.assertEqual(lines[-2], {"type": "update", "message_id": "A1", "rev": 3,
+                                     "state": "retracted", "bound": False, "text": ""})
+        self.assertEqual(lines[-1]["error"], "attribution_conflict")
+
+    async def test_closed_connection_after_ack_is_unavailable_not_invalid_ack(self):
+        client = FakeClient(True, [ready()])
+        calls = {"n": 0}
+
+        async def overflowing(timeout=None):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return ready()
+            # rpc_client raises this when its local notification queue fills.
+            raise WireError("notification queue full")
+        client.next_notification = overflowing
+        code, lines = await self.run_cli(client, send_args(
+            "--session", "S1", "--text", "hi", "--stream", "--timeout", "5"))
+        self.assertEqual(code, 1)
+        self.assertEqual(lines[0]["type"], "ack")
+        self.assertEqual(lines[-1]["error"], "unavailable")
         self.assertEqual(client.count("chat.send_text"), 1)
 
     async def test_no_wait_main_ack_only(self):
