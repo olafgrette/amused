@@ -12,6 +12,8 @@ from . import host
 
 JOURNAL = "commissioning.json"
 ATTEMPT_KEY = "amused_commissioning_attempt"
+TOKEN_REQUIRED = "configure the target SDK token before reserving"
+TOKEN_CONFIGURED = "the target already has an SDK token"
 _ID = re.compile(r"[a-f0-9]{32}")
 _DIGEST = re.compile(r"[a-f0-9]{64}")
 _PAIR_FIELDS = {"access_token", "refresh_token", "access_token_saved_at", "sdk_token_hint",
@@ -116,21 +118,29 @@ def recover_for_host(directory, saved):
     return _recover(directory, _journal(directory), saved)
 
 
-def _target_token(directory):
-    if not host._private_file(directory / config.SDK_TOKEN_FILE):
+def _target_token(directory, supplied):
+    saved = host._private_file(directory / config.SDK_TOKEN_FILE)
+    if supplied is not None:
+        if saved or "AMUSED_SDK_TOKEN" in os.environ:
+            raise host.StateError(TOKEN_CONFIGURED)
+        try:
+            host._save_token(directory, supplied, replace=False)
+        except FileExistsError:
+            raise host.StateError(TOKEN_CONFIGURED) from None
+    elif not saved:
         if "AMUSED_SDK_TOKEN" not in os.environ:
-            raise host.StateError("configure the target SDK token before reserving")
+            raise host.StateError(TOKEN_REQUIRED)
         host._token_for_pairing(directory)
     return host._read_token(directory)
 
 
-def _reserve(directory, journal, attempt):
+def _reserve(directory, journal, attempt, supplied):
     # An interrupted legacy SDK writer may have left its only record in .tmp.
     for name in (config.PAIRING_FILE, config.IDENTITY_FILE):
         if host._private_file(directory / (name + ".tmp")):
             raise host.StateError("interrupted SDK state needs repair")
     ident = host._saved_identity(directory, None)
-    token = _target_token(directory)
+    token = _target_token(directory, supplied)
     ident = ident or identity.load_or_create(directory)
     if journal is None:
         journal = {"mac": ident.mac, "pending": None, "closed": {}}
@@ -213,6 +223,8 @@ def _handle(directory, request):
             raise host.StateError("invalid target pairing record")
     elif op in ("reserve", "release") and "node_id" in request:
         fields.add("node_id")
+    elif op == "reserve" and isinstance(request.get("sdk_token"), str):
+        fields.add("sdk_token")
     if op not in ("reserve", "import", "attempt-status", "release") or set(request) != fields:
         raise host.StateError("invalid commissioning request")
 
@@ -247,10 +259,12 @@ def _handle(directory, request):
         pending = _recover(directory, journal, saved)
         if reply := _receipt(directory, journal, request):
             return reply
+        if pending and pending["attempt_id"] == attempt and "sdk_token" in request:
+            raise host.StateError(TOKEN_CONFIGURED)
         if op == "reserve" and not pending:
             if saved is not None:
                 raise host.StateError("a pairing record already exists")
-            journal = _reserve(directory, journal, attempt)
+            journal = _reserve(directory, journal, attempt, request.get("sdk_token"))
             pending = journal["pending"]
         if not pending or pending["attempt_id"] != attempt:
             if op == "attempt-status":

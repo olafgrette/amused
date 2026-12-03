@@ -97,7 +97,8 @@ def main(argv=None):
                          help="Enable the Gadget SDK crash report on the next registration")
     commands.add_parser("status", help="Print daemon status as JSON")
     pairing = commands.add_parser("pair", help="Pair a local or remote host over Bluetooth")
-    pairing.add_argument("--remote", metavar="SSH_HOST", help="Pair this SSH target from the laptop")
+    pairing.add_argument("--remote", metavar="SSH_HOST",
+                         help="Pair this SSH target from the laptop; prompt for a missing target SDK token")
     recovery = pairing.add_mutually_exclusive_group()
     recovery.add_argument("--resume", metavar="ATTEMPT_ID",
                           help="Recover a remote attempt using its existing pairing record")

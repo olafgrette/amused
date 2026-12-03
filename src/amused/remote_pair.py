@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager, nullcontext
 import errno
+import getpass
 import json
 import os
 from pathlib import Path
@@ -12,6 +13,7 @@ import stat
 import subprocess
 import sys
 import time
+import warnings
 
 from musegadget import config, identity
 
@@ -34,7 +36,11 @@ _TARGET_ERRORS = {
     "cannot read or persist commissioning state",
     "commissioning reservation was released",
     "commissioning state does not match the target identity",
-    "configure the target SDK token before reserving",
+    commissioning.TOKEN_REQUIRED,
+    commissioning.TOKEN_CONFIGURED,
+    "invalid commissioning request",
+    "the SDK token is not valid; copy it again from gadgets.muse.ai",
+    "SDK token is empty or unreadable",
     "damaged commissioning history",
     "damaged commissioning reservation",
     "interrupted SDK state needs repair",
@@ -130,12 +136,14 @@ def _exchange(hostname, request):
         raise Unconfirmed("SSH exchange did not return a valid reply") from None
 
 
-def _request(hostname, attempt, op, *, node=None, pairing=None):
+def _request(hostname, attempt, op, *, node=None, pairing=None, sdk_token=None):
     request = {"op": op, "attempt_id": attempt}
     if node is not None and op != "attempt-status":
         request["node_id"] = node
     if pairing is not None:
         request["pairing"] = pairing
+    if sdk_token is not None:
+        request["sdk_token"] = sdk_token
     reply = _exchange(hostname, request)
     if set(reply) == {"error"} and isinstance(reply["error"], str):
         message = reply["error"]
@@ -171,6 +179,29 @@ def _request(hostname, attempt, op, *, node=None, pairing=None):
     if set(reply) != fields:
         raise Unconfirmed("invalid target commissioning reply")
     return reply
+
+
+def _reserve(hostname, attempt, node):
+    try:
+        return _request(hostname, attempt, "reserve", node=node)
+    except Rejected as exc:
+        if node is not None or str(exc) != commissioning.TOKEN_REQUIRED:
+            raise
+    if not sys.stdin.isatty():
+        raise Rejected("run pairing in a terminal or provision /var/lib/amused/sdk_token on the target")
+    with warnings.catch_warnings():
+        # getpass can fall back to echoed input when terminal control fails.
+        warnings.simplefilter("error", getpass.GetPassWarning)
+        try:
+            token = getpass.getpass(f"Muse SDK token for {hostname} (hidden): ")
+        except (EOFError, getpass.GetPassWarning):
+            raise ValueError("could not read a hidden SDK token from the terminal") from None
+    try:
+        return _request(hostname, attempt, "reserve", sdk_token=token)
+    except Rejected as exc:
+        if str(exc) == "invalid commissioning request":
+            raise Rejected("upgrade the target helper or provision /var/lib/amused/sdk_token on the target") from None
+        raise
 
 
 def _stage_path(attempt, *, create):
@@ -363,7 +394,7 @@ def _run(hostname, attempt, stage, meta, *, locked, fresh, release):
         # stage. Only this manifest proves that the phone setup never started.
         print(f"Commissioning attempt {attempt} on {hostname}", flush=True)
         try:
-            reply = _request(hostname, attempt, "reserve", node=node)
+            reply = _reserve(hostname, attempt, node)
         except Rejected as exc:
             if node is None and str(exc) in ("a pairing record already exists", "no matching commissioning reservation"):
                 _check_before_ble(stage)

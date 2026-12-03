@@ -56,6 +56,7 @@ class ClientTests(unittest.TestCase):
     def target_request(self, request):
         with patch.dict(os.environ, {config.SDK_TOKEN_ENV: "", config.GADGET_NODE_ID_ENV: "1",
                                      config.CUSTOM_SERVER_HOSTS_ENV: "0"}):
+            os.environ.pop("AMUSED_SDK_TOKEN", None)
             reply = commissioning.handle_request(self.target, request)
             if reply.get("state") == "committed":
                 reply["registered"] = self.registered
@@ -132,6 +133,69 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(self.requests[-1], "attempt-status")
         self.assertEqual(config.load_json(config.PAIRING_FILE, self.target)["refresh_token"], "rotated")
         self.ble.assert_called_once()
+
+    def test_missing_target_token_prompts_once_and_resumes_after_lost_reserve_reply(self):
+        token_path = self.target / config.SDK_TOKEN_FILE
+        token_path.unlink()
+
+        def lose_reply(request):
+            reply = self.target_request(request)
+            if "sdk_token" in request:
+                self.assertEqual(reply["state"], "pending")
+                raise client.Unconfirmed("lost reservation reply")
+            return reply
+
+        self.handler = lose_reply
+        with patch("sys.stdin.isatty", return_value=True), patch.object(client.getpass, "getpass", return_value=TOKEN) as ask:
+            code, output = self.invoke()
+            self.assertEqual(code, 1, output)
+            self.assertIn(f"--resume {ATTEMPT}", output)
+            self.assertEqual(token_path.read_text().strip(), TOKEN)
+            self.assertEqual(token_path.stat().st_mode & 0o777, 0o600)
+            self.assertNotIn(TOKEN, (self.target / commissioning.JOURNAL).read_text())
+            self.ble.assert_not_called()
+            self.handler = self.target_request
+            code, output = self.invoke("--resume", ATTEMPT)
+        self.assertEqual(code, 0, output)
+        ask.assert_called_once()
+        self.assertIn(HOST, ask.call_args.args[0])
+        self.assertFalse(self.stage.exists())
+        self.ble.assert_called_once()
+
+    def test_noninteractive_then_invalid_token_then_success(self):
+        token_path = self.target / config.SDK_TOKEN_FILE
+        token_path.unlink()
+        invalid = "private-invalid-input"
+        with patch("sys.stdin.isatty", return_value=False), patch.object(client.getpass, "getpass") as ask:
+            code, output = self.invoke()
+            self.assertEqual(code, 1, output)
+            self.assertIn("terminal", output)
+            ask.assert_not_called()
+        with patch("sys.stdin.isatty", return_value=True), patch.object(client.getpass, "getpass", side_effect=[invalid, TOKEN]):
+            code, output = self.invoke("--resume", ATTEMPT)
+            self.assertEqual(code, 1, output)
+            self.assertNotIn(invalid, output)
+            self.assertFalse(token_path.exists())
+            self.assertFalse((self.target / commissioning.JOURNAL).exists())
+            self.ble.assert_not_called()
+            code, output = self.invoke("--resume", ATTEMPT)
+            self.assertEqual(code, 0, output)
+
+    def test_token_configured_during_prompt_is_preserved(self):
+        token_path = self.target / config.SDK_TOKEN_FILE
+        token_path.unlink()
+
+        def provision(_):
+            token_path.touch(mode=0o600)
+            token_path.write_text(TOKEN)
+            return LOCAL_TOKEN
+
+        with patch("sys.stdin.isatty", return_value=True), patch.object(client.getpass, "getpass", side_effect=provision):
+            code, output = self.invoke()
+        self.assertEqual(code, 1, output)
+        self.assertIn(commissioning.TOKEN_CONFIGURED, output)
+        self.assertEqual(token_path.read_text(), TOKEN)
+        self.ble.assert_not_called()
 
     def test_lost_import_and_status_preserves_record_until_confirmed(self):
         def offline(request):
@@ -275,6 +339,8 @@ class ClientTests(unittest.TestCase):
     def test_fresh_reserve_cannot_replace_foreign_pending_or_committed_pairing(self):
         other = "b" * 32
         self.target_request({"op": "reserve", "attempt_id": other})
+        self.assertEqual(self.target_request({"op": "reserve", "attempt_id": ATTEMPT, "sdk_token": LOCAL_TOKEN}),
+                         {"error": "no matching commissioning reservation"})
         self.assertEqual(self.invoke()[0], 1)
         self.assertFalse(self.stage.exists())
         self.assertEqual(self.target_request({"op": "attempt-status", "attempt_id": other})["state"], "pending")
@@ -389,7 +455,8 @@ class ClientTests(unittest.TestCase):
 
     def test_unknown_release_preserves_pre_ble_stage_even_with_unexpected_record(self):
         self.handler = lambda req: {"error": "configure the target SDK token before reserving"}
-        self.assertEqual(self.invoke()[0], 1)
+        with patch("sys.stdin.isatty", return_value=False):
+            self.assertEqual(self.invoke()[0], 1)
         self.handler = self.target_request
         config.save_json(config.PAIRING_FILE, {"refresh_token": "issued-refresh"}, self.stage)
         self.assertEqual(self.invoke("--release", ATTEMPT)[0], 1)

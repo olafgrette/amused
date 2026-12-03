@@ -140,6 +140,10 @@ def _token_for_pairing(directory):
         if not sys.stdin.isatty():
             raise StateError("set AMUSED_SDK_TOKEN or run pairing in a terminal")
         token = getpass.getpass("Muse Gadget SDK token (hidden): ")
+    _save_token(directory, token)
+
+
+def _save_token(directory, token, *, replace=True):
     # Validate with the SDK before publishing the token in the live state.
     with tempfile.TemporaryDirectory(dir=directory) as tmp:
         staging = Path(tmp)
@@ -150,7 +154,12 @@ def _token_for_pairing(directory):
             stream.flush()
             os.fsync(stream.fileno())
         _read_token(staging)
-        token_path.replace(directory / config.SDK_TOKEN_FILE)
+        destination = directory / config.SDK_TOKEN_FILE
+        if replace:
+            token_path.replace(destination)
+        else:
+            # An administrator can provision the file while the laptop prompts.
+            os.link(token_path, destination)
 
 
 def _bluetooth_setup():

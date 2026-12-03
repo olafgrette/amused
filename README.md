@@ -100,7 +100,7 @@ Run the upgrade as the login account already selected for the shell runner. It u
 For a downloaded wheel, pass its path to the installed upgrade script. Older installations can use `systemd/upgrade-paired-host` from the matching release source archive.
 
 ```sh
-sudo bash /opt/amused/share/amused/systemd/upgrade-paired-host ./amused-0.1.0-py3-none-any.whl "$(id -un)"
+sudo bash /opt/amused/share/amused/systemd/upgrade-paired-host ./amused-0.2.0-py3-none-any.whl "$(id -un)"
 ```
 
 To build the wheel locally, run the following from the daemon checkout or extracted source root.
@@ -131,7 +131,7 @@ Download the AMuseD wheel from [GitHub Releases](https://github.com/olafgrette/a
 login_account="$(id -un)"
 sudo useradd --system --user-group --home-dir /var/lib/amused --no-create-home --shell /usr/sbin/nologin amused
 sudo sh -c 'umask 022; exec uv venv --python /usr/bin/python3 --system-site-packages /opt/amused'
-sudo sh -c 'umask 022; exec uv pip install --no-cache --link-mode copy --python /opt/amused/bin/python "$1"' sh ./amused-0.1.0-py3-none-any.whl
+sudo sh -c 'umask 022; exec uv pip install --no-cache --link-mode copy --python /opt/amused/bin/python "$1"' sh ./amused-0.2.0-py3-none-any.whl
 sudo -u amused /opt/amused/bin/amused sdk list --json
 unit_dir=/opt/amused/share/amused/systemd
 sudo install -m 0644 "$unit_dir/amused.service" "$unit_dir/amused-shell@.socket" "$unit_dir/amused-shell@.service" /etc/systemd/system/
@@ -154,13 +154,15 @@ After registration, verify that the node ID matches. From a phone chat, ask Muse
 
 ## Pair a headless host from a laptop
 
-Install AMuseD on the unpaired target and start its units. Place the target's SDK token in `/var/lib/amused/sdk_token`, owned by the service account with mode `0600`. On the laptop, install the same AMuseD version with the Linux Bluetooth dependencies. The laptop can already have its own paired gadget.
+Install AMuseD on the unpaired target and start its units. On the laptop, install the same AMuseD version with the Linux Bluetooth dependencies. The laptop can already have its own paired gadget.
 
-Use an SSH login with a verified target host key and permission to run `sudo -n -u amused -- /opt/amused/bin/amused pair-target` on the target. This helper can return the SDK token during commissioning. Grant access only to a commissioning administrator.
+Use an SSH login with a verified target host key and permission to run `sudo -n -u amused -- /opt/amused/bin/amused pair-target` on the target. This helper can provision a missing SDK token and read the saved token during commissioning. Grant access only to a commissioning administrator.
 
 ```sh
 amused pair --remote USER@TARGET
 ```
+
+If the target needs an SDK token, enter it at the hidden laptop prompt. The CLI sends it over SSH. The target checks the token format and saves it in `/var/lib/amused/sdk_token`, owned by `amused` with mode `0600`. Muse checks the credential during pairing. For unattended setup or a v0.1.0 target, provision that file before running the command.
 
 Keep the attempt ID printed by the CLI. Select the displayed Bluetooth device in the Muse app near the laptop. The laptop keeps the target's temporary credentials under `${XDG_STATE_HOME:-~/.local/state}/amused/commissioning/ATTEMPT_ID` until it confirms the import. The target's daemon handles token rotation and registration. Registration may still be pending when the CLI confirms the commit.
 
@@ -174,7 +176,7 @@ amused pair --remote USER@TARGET --resume ATTEMPT_ID
 
 If the laptop lost the issued record and the target still reports a pending attempt, the device may exist only in Muse. Remove that orphan in the app before commissioning again. Use `amused pair --remote USER@TARGET --release ATTEMPT_ID` to release the target's pending reservation. A status of `unknown` can precede a delayed reserve request. Keep the attempt ID and check the same target again before treating the reservation as released.
 
-If the target reports that another process owns its pairing state, resume with the same attempt ID after that process finishes. If Muse rejects the target's SDK token, replace it on the target, release the old attempt, and start a new one.
+If the target reports that another process owns its pairing state, resume with the same attempt ID after that process finishes. If Muse rejects the target's SDK token, release that attempt with `--release ATTEMPT_ID`. To enter a replacement at the laptop prompt, remove the rejected `/var/lib/amused/sdk_token` on the unpaired target and run `amused pair --remote USER@TARGET` again. For a provisioned token, correct the credential at its source before retrying.
 
 Back up the target's private state directory as a unit. Its commissioning history belongs to the identity that issued its receipts. When restoring, use `identity.json`, `pairing.json` (if present) and `commissioning.json` from the same backup. A target with a different identity needs its own state directory.
 

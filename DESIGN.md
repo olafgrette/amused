@@ -142,7 +142,7 @@ An explicit rejection of `link.register` applies to the entire catalog. Core ret
 
 For a headless target, use `amused pair --remote <ssh-host>`. SSH authenticates the target for this operation. The phone is near the laptop.
 
-1. The target reserves a fresh attempt and supplies its gadget identity, expected node ID, and SDK token. Refuse to replace an existing pairing during ordinary commissioning.
+1. If the target lacks an SDK token, the laptop prompts with input hidden and sends the token over SSH with the reservation request. The target provisions it only if still absent. The target reserves a fresh attempt and supplies its gadget identity, expected node ID, and SDK token. Refuse to replace an existing pairing during ordinary commissioning.
 2. The CLI invokes stock SDK pairing in a private temporary state directory on the laptop. It uses the target’s settings even if the laptop is itself a gadget. Only the pairing operation runs against that temporary state.
 3. The CLI returns the issued pairing record over SSH. The target verifies the pending attempt and node ID, commits the record atomically, and records enough state to answer a repeated status query after a crash. Only the target serves or refreshes this pairing.
 4. The CLI clears temporary credentials after confirmed import. It reports **pairing committed** separately from **registered with Muse**. A cloud outage can delay registration after a successful import.
