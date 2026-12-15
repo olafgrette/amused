@@ -40,6 +40,10 @@ CATALOG_COALESCE_S = 1.0
 POLL_SECONDS = 1
 STATE_RETRY_SECONDS = 5
 REJECTED_SDK_TOKEN = 65
+NO_NODE_ID_RECOVERY = (
+    f"{config.NO_NODE_ID} Stop the daemon and back up its private state. Move pairing.json to private storage "
+    "outside the state directory, run amused pair, then start the daemon."
+)
 LOG = logging.getLogger(__name__)
 
 
@@ -61,6 +65,12 @@ def prepare_state() -> Path:
             raise StateError("the amused service account is missing") from None
         if uid != service_uid:
             raise StateError("run as the amused service account")
+    # The SDK sweeps directories it owns on revocation. AMuseD keeps its
+    # service lock and commissioning receipts across owners.
+    resolved = directory.resolve()
+    if (resolved.is_relative_to(config.DEFAULT_STATE_DIR.resolve())
+            or any((path / config.OWNED_MARK_FILE).exists() for path in (resolved, *resolved.parents))):
+        raise StateError("the SDK manages this path. Set AMUSED_STATE_DIR to a dedicated AMuseD directory")
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     info = directory.lstat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != uid or info.st_mode & 0o077:
@@ -117,6 +127,14 @@ def _saved_identity(directory, pairing):
     ):
         raise StateError("saved pairing does not match its identity")
     return ident
+
+
+def _check_saved_pairing(saved):
+    problem = config.pairing_problem(saved)
+    if problem == config.NO_NODE_ID:
+        problem = NO_NODE_ID_RECOVERY
+    if problem:
+        raise StateError(problem)
 
 
 def _read_token(directory):
@@ -176,16 +194,20 @@ def _bluetooth_setup():
 
 
 def pair(directory, *, staging=False):
-    from .commissioning import recover_for_host
+    from .commissioning import check_pairing_scratch, recover_for_host
 
     with exclusive(directory, os.O_DIRECTORY) as acquired:
         # Even a corrupt record may contain the only copy of rotated tokens.
         if _private_file(directory / config.PAIRING_FILE):
+            saved = config.load_json(config.PAIRING_FILE, directory)
+            if saved and "node_id" not in saved and config.pairing_problem(saved) == config.NO_NODE_ID:
+                raise StateError(NO_NODE_ID_RECOVERY)
             raise StateError("a pairing record already exists")
         if not acquired:
             raise StateError("another process owns the pairing state")
         if recover_for_host(directory, None):
             raise StateError("a remote commissioning attempt owns the pairing state")
+        check_pairing_scratch(directory)
         _saved_identity(directory, None)
         _token_for_pairing(directory)
         # SDK pair() can return with a provisioning thread still running. Fork
@@ -225,8 +247,7 @@ def pair(directory, *, staging=False):
                 raise StateError("SDK token rejected; run pairing with a replacement token")
             raise StateError("Bluetooth setup ended without a committed pairing")
         saved = config.load_json(config.PAIRING_FILE, directory)
-        if problem := config.pairing_problem(saved):
-            raise StateError(problem)
+        _check_saved_pairing(saved)
         _saved_identity(directory, saved)
         if not staging:
             print("Pairing committed. Run amused status to check registration.")
@@ -280,12 +301,23 @@ class ShellCommands:
 
     def __init__(self, providers=None):
         self.providers = providers if providers is not None else ProviderRegistry()
-        self.session = None
+        self._session = None
         self.catalog = None
         self.runner = RunnerClient()
         self.last_accepted = {}
         self.rejected = {}
         self.recovering = False
+
+    @property
+    def session(self):
+        # Local operators and calls queued on a provider writer must stop
+        # routing immediately, even before the SDK's owner watcher wakes.
+        session = self._session
+        return session if session is not None and session.owned() else None
+
+    @session.setter
+    def session(self, session):
+        self._session = session
 
     def specs(self, **metadata):
         local = _command_specs(self.providers.commands())
@@ -329,13 +361,35 @@ class ShellCommands:
         return asyncio.run_coroutine_threadsafe(call, catalog.loop).result()
 
 
+def _save_rotated_pairing(pairing, rotated):
+    from .commissioning import _sync_directory
+
+    directory = config.state_dir()
+    with config.owner_lock(directory):
+        # load_json treats most read errors as absence. We still have the only
+        # copy of the new credentials if the old record is temporarily unreadable.
+        try:
+            saved = json.loads((directory / config.PAIRING_FILE).read_text(encoding="utf-8"))
+        except (FileNotFoundError, ValueError):
+            return False
+        # A previous attempt may have renamed the file before the directory
+        # sync failed. Finish that commit while the same record is still there.
+        if saved != rotated:
+            if saved != pairing:
+                return False
+            config.save_json(config.PAIRING_FILE, rotated, directory)
+        _sync_directory(directory)
+        return True
+
+
 class ShellService(Service):
-    def __init__(self, ident, token, providers=None):
+    def __init__(self, ident, token, providers=None, *, pairing=None):
         self.shell = ShellCommands(providers)
         super().__init__(identity=ident, executor=self.shell, sdk_token=token,
                          model_id="amused", model_name="AMuseD", guide=None)
         self.backing_off = False
         self.persistence_error = None
+        self._validated_owner = config.pairing_owner(pairing)
 
     def stop(self):
         self.shell.session = None
@@ -343,6 +397,11 @@ class ShellService(Service):
         super().stop()
 
     async def _maybe_refresh(self, pairing, force=False):
+        # Host validates the identity, permissions and commissioning receipt
+        # before each new owner can register or refresh.
+        if self._validated_owner is not None and self._validated_owner != config.pairing_owner(pairing):
+            self.stop()
+            return None
         # The pinned SDK has no hook between receiving new tokens and saving
         # them. Keep its refresh policy, but retain that response across I/O errors.
         if not force and (pairing.get("access_token_saved_at", 0) > time.time() - TOKEN_REFRESH_AGE_S
@@ -355,15 +414,17 @@ class ShellService(Service):
         )
         if not tokens:
             if status == 401:
-                config.delete_json(config.PAIRING_FILE)
+                if await asyncio.to_thread(config.forget_owner, pairing=pairing):
+                    LOG.warning("pairing revoked. Run amused pair to set up again.")
                 return None
             return None if force else pairing
 
-        rotated = {**pairing, "access_token": tokens["access_token"],
-                   "refresh_token": tokens["refresh_token"], "access_token_saved_at": int(time.time())}
+        rotated = {**pairing, "pairing_id": config.pairing_owner(pairing),
+                   "access_token": tokens["access_token"], "refresh_token": tokens["refresh_token"],
+                   "access_token_saved_at": int(time.time())}
         while True:
             try:
-                config.save_json(config.PAIRING_FILE, rotated)
+                saved = await asyncio.to_thread(_save_rotated_pairing, pairing, rotated)
             except OSError as exc:
                 problem = f"cannot save rotated credentials: {exc.strerror or type(exc).__name__}"
                 if problem != self.persistence_error:
@@ -371,9 +432,12 @@ class ShellService(Service):
                 self.persistence_error = problem
             else:
                 self.persistence_error = None
+                if not saved:
+                    LOG.warning("pairing changed during token refresh. Discarding the superseded credentials.")
+                    return None
                 return None if self._stop.is_set() else rotated
-            # Keep the sole writer lock and the only copy of the new tokens,
-            # including during graceful shutdown. A stop wakes the first retry.
+            # Retain the new tokens and the AMuseD directory lock through
+            # graceful shutdown. A stop wakes the first retry.
             if self._stop.is_set():
                 await asyncio.sleep(STATE_RETRY_SECONDS)
             else:
@@ -435,9 +499,10 @@ class ShellService(Service):
                 return
 
     async def _sleep(self, seconds):
-        # The pinned SDK reaches this hook after a failed connection or
-        # revocation. Give the state lock back to commissioning on revocation.
-        if not (config.state_dir() / config.PAIRING_FILE).exists():
+        # An absent or invalid replacement can send the SDK straight to sleep
+        # before it calls _maybe_refresh. Return control to the host in either case.
+        if ((self._validated_owner is not None and not config.pairing_is(self._validated_owner))
+                or not (config.state_dir() / config.PAIRING_FILE).exists()):
             self.stop()
             return
         self.backing_off = True
@@ -518,8 +583,7 @@ class Host:
         saved = None
         if _private_file(directory / config.PAIRING_FILE):
             saved = config.load_json(config.PAIRING_FILE, directory)
-            if problem := config.pairing_problem(saved):
-                raise StateError(problem)
+            _check_saved_pairing(saved)
         pending = recover_for_host(directory, saved)
         ident = _saved_identity(directory, saved) or identity.load_or_create(directory)
         self.identity = ident
@@ -531,7 +595,7 @@ class Host:
             self.state = "pairing" if pending else "unpaired"
             return
         token = _read_token(directory) if _private_file(directory / config.SDK_TOKEN_FILE) else None
-        self.service = ShellService(ident, token, self.providers)
+        self.service = ShellService(ident, token, self.providers, pairing=saved)
         try:
             await self.service.run()
         finally:

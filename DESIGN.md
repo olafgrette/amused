@@ -140,6 +140,8 @@ An explicit rejection of `link.register` applies to the entire catalog. Core ret
 
 `amused pair` runs once with access to the local BLE adapter and the target’s state. A single commissioning attempt owns the state transition. Ordinary service startup uses the saved pairing and reconnects over the internet.
 
+New pairings use a `gadget-` node ID. Existing credentials keep their stored node ID, including a `homelink-` ID. Credentials that predate stored node IDs require pairing again. The SDK assigns a separate `pairing_id` to each new pairing. Token rotation preserves it, including when the SDK derives the first owner ID from an older record. AMuseD compares the saved record under the SDK owner lock on each write retry and on revocation. It retains rotated credentials until the file and its directory entry are durable or another pairing supersedes them. [SDK token rotation][rotation]
+
 For a headless target, use `amused pair --remote <ssh-host>`. SSH authenticates the target for this operation. The phone is near the laptop.
 
 1. If the target lacks an SDK token, the laptop prompts with input hidden and sends the token over SSH with the reservation request. The target provisions it only if still absent. The target reserves a fresh attempt and supplies its gadget identity, expected node ID, and SDK token. Refuse to replace an existing pairing during ordinary commissioning.
@@ -274,22 +276,22 @@ A client that cancels a staged download discards its staging file even if a succ
 Wire tests check close-on-exec and descriptor cleanup when EOF follows the first header byte. Transfer tests cover both orderings of upload EOF and source confirmation, mismatched byte counts and local disk failure after a successful download terminal. [Wire tests](tests/test_wire.py) · [Transfer tests](tests/test_transfers.py) · [Rust SDK tests](https://github.com/olafgrette/amused-sdk-rs/tree/main/tests)
 
 [recvmsg]: https://man7.org/linux/man-pages/man2/recvmsg.2.html
-[image-input]: https://github.com/facebookincubator/muse-gadget-sdk/blob/a5f809f621c4cbdbd37336fe17e7cdb74cebf3fe/linux/src/musegadget/link_client.py#L445-L470
-[param-types]: https://github.com/facebookincubator/muse-gadget-sdk/blob/a5f809f621c4cbdbd37336fe17e7cdb74cebf3fe/linux/src/musegadget/commands.py#L150-L161
-[control-budget]: https://github.com/facebookincubator/muse-gadget-sdk/blob/a5f809f621c4cbdbd37336fe17e7cdb74cebf3fe/linux/src/musegadget/link_client.py#L68-L75
-[executor]: https://github.com/facebookincubator/muse-gadget-sdk/blob/a5f809f621c4cbdbd37336fe17e7cdb74cebf3fe/linux/src/musegadget/executor.py#L176-L229
+[image-input]: https://github.com/facebookincubator/muse-gadget-sdk/blob/6a1630e38ee1444b648beea70b02a2ef10bc9ac1/linux/src/musegadget/link_client.py#L462-L487
+[param-types]: https://github.com/facebookincubator/muse-gadget-sdk/blob/6a1630e38ee1444b648beea70b02a2ef10bc9ac1/linux/src/musegadget/commands.py#L150-L161
+[control-budget]: https://github.com/facebookincubator/muse-gadget-sdk/blob/6a1630e38ee1444b648beea70b02a2ef10bc9ac1/linux/src/musegadget/link_client.py#L69-L76
+[executor]: https://github.com/facebookincubator/muse-gadget-sdk/blob/6a1630e38ee1444b648beea70b02a2ef10bc9ac1/linux/src/musegadget/executor.py#L176-L229
 [unix]: https://man7.org/linux/man-pages/man7/unix.7.html
 [pipe]: https://man7.org/linux/man-pages/man7/pipe.7.html
-[invoke]: https://github.com/facebookincubator/muse-gadget-sdk/blob/a5f809f621c4cbdbd37336fe17e7cdb74cebf3fe/linux/src/musegadget/link_client.py#L874-L927
-[chat]: https://github.com/facebookincubator/muse-gadget-sdk/blob/a5f809f621c4cbdbd37336fe17e7cdb74cebf3fe/linux/AGENTS.md#L445-L476
+[invoke]: https://github.com/facebookincubator/muse-gadget-sdk/blob/6a1630e38ee1444b648beea70b02a2ef10bc9ac1/linux/src/musegadget/link_client.py#L897-L958
+[chat]: https://github.com/facebookincubator/muse-gadget-sdk/blob/6a1630e38ee1444b648beea70b02a2ef10bc9ac1/linux/AGENTS.md#L508-L539
 [jsonrpc]: https://www.jsonrpc.org/specification
-[hooks]: https://github.com/facebookincubator/muse-gadget-sdk/blob/a5f809f621c4cbdbd37336fe17e7cdb74cebf3fe/linux/AGENTS.md#L370-L405
-[concurrency]: https://github.com/facebookincubator/muse-gadget-sdk/blob/a5f809f621c4cbdbd37336fe17e7cdb74cebf3fe/linux/README.md#L124-L131
-[files]: https://github.com/facebookincubator/muse-gadget-sdk/blob/a5f809f621c4cbdbd37336fe17e7cdb74cebf3fe/linux/README.md#L361-L402
-[registration]: https://github.com/facebookincubator/muse-gadget-sdk/blob/a5f809f621c4cbdbd37336fe17e7cdb74cebf3fe/linux/README.md#L542-L547
-[reconnect]: https://github.com/facebookincubator/muse-gadget-sdk/blob/a5f809f621c4cbdbd37336fe17e7cdb74cebf3fe/linux/src/musegadget/service.py#L166-L181
-[session]: https://github.com/facebookincubator/muse-gadget-sdk/blob/a5f809f621c4cbdbd37336fe17e7cdb74cebf3fe/linux/src/musegadget/service.py#L208-L216
-[headless]: https://github.com/facebookincubator/muse-gadget-sdk/blob/a5f809f621c4cbdbd37336fe17e7cdb74cebf3fe/linux/docs/raspberry-pi-2-headless.md#L87-L166
-[pair]: https://github.com/facebookincubator/muse-gadget-sdk/blob/a5f809f621c4cbdbd37336fe17e7cdb74cebf3fe/linux/src/musegadget/pair.py#L63-L150
-[rotation]: https://github.com/facebookincubator/muse-gadget-sdk/blob/a5f809f621c4cbdbd37336fe17e7cdb74cebf3fe/linux/src/musegadget/service.py#L262-L295
-[cleanup]: https://github.com/facebookincubator/muse-gadget-sdk/blob/a5f809f621c4cbdbd37336fe17e7cdb74cebf3fe/linux/docs/raspberry-pi-2-headless.md#L168-L185
+[hooks]: https://github.com/facebookincubator/muse-gadget-sdk/blob/6a1630e38ee1444b648beea70b02a2ef10bc9ac1/linux/AGENTS.md#L423-L459
+[concurrency]: https://github.com/facebookincubator/muse-gadget-sdk/blob/6a1630e38ee1444b648beea70b02a2ef10bc9ac1/linux/README.md#L127-L134
+[files]: https://github.com/facebookincubator/muse-gadget-sdk/blob/6a1630e38ee1444b648beea70b02a2ef10bc9ac1/linux/README.md#L364-L405
+[registration]: https://github.com/facebookincubator/muse-gadget-sdk/blob/6a1630e38ee1444b648beea70b02a2ef10bc9ac1/linux/README.md#L545-L550
+[reconnect]: https://github.com/facebookincubator/muse-gadget-sdk/blob/6a1630e38ee1444b648beea70b02a2ef10bc9ac1/linux/src/musegadget/service.py#L198-L215
+[session]: https://github.com/facebookincubator/muse-gadget-sdk/blob/6a1630e38ee1444b648beea70b02a2ef10bc9ac1/linux/src/musegadget/service.py#L245-L260
+[headless]: https://github.com/facebookincubator/muse-gadget-sdk/blob/6a1630e38ee1444b648beea70b02a2ef10bc9ac1/linux/docs/raspberry-pi-2-headless.md#L87-L167
+[pair]: https://github.com/facebookincubator/muse-gadget-sdk/blob/6a1630e38ee1444b648beea70b02a2ef10bc9ac1/linux/src/musegadget/pair.py#L63-L158
+[rotation]: https://github.com/facebookincubator/muse-gadget-sdk/blob/6a1630e38ee1444b648beea70b02a2ef10bc9ac1/linux/src/musegadget/service.py#L341-L381
+[cleanup]: https://github.com/facebookincubator/muse-gadget-sdk/blob/6a1630e38ee1444b648beea70b02a2ef10bc9ac1/linux/docs/raspberry-pi-2-headless.md#L169-L186

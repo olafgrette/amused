@@ -701,6 +701,8 @@ class VoiceCallTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(started["session_id"], "voice-sess-1")
         self.assertEqual(started["thread_id"], "thread-42")
         self.assertEqual(vm["events"][0]["device_id"], "homelink-123456")
+        self.assertNotIn("device", vm["events"][0])
+        self.assertIs(vm["events"][0]["screen"], False)
 
         # Start output pipe drain concurrently.
         out_pcm = bytearray()

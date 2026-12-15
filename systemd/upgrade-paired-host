@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Upgrade the Python package on an existing paired host. Never open SDK state.
 #
-# A copy of the live environment is taken first. The wheel is installed
-# in place only under traps that restore that copy on any failed step or
-# on INT/TERM (a copied venv is only ever run from its real location).
+# Prepare the wheel and its dependencies against a copy of the live environment.
+# Install offline in place under traps that restore a backup on failure or
+# INT/TERM. A copied venv is only ever run from its real location.
 # Exactly one previous release is kept, at <root>/opt/amused-previous.
 #
 # An active runner keeps its loaded code across broker upgrades. To refresh a
@@ -200,6 +200,7 @@ abort_upgrade() {
         fi
     fi
     if [[ $swapped == 1 ]]; then
+        rm -rf -- "$work/cache"
         echo "Failed package retained at $work/failed-env." >&2
     else
         rm -rf -- "$work"
@@ -211,19 +212,25 @@ trap 'abort_upgrade 1 failed-step' ERR
 trap 'abort_upgrade 130 interrupt' INT
 trap 'abort_upgrade 143 termination' TERM
 
-# Copy the working environment, then install and check in place under
-# the traps above. From here on, abort restores the copy.
+install_wheel() (
+    # Both the daemon and the operator must be able to read new package files.
+    # Populate a fresh private cache under this umask, then copy from it.
+    umask 022
+    exec uv pip install --cache-dir "$work/cache" --link-mode copy \
+        --reinstall-package amused --python "$install_dir/bin/python" "$@" "$wheel"
+)
+
+# Use the live interpreter and resolve against the installed versions in a
+# disposable prefix. Fetch and build while the paired service is still running.
+cp -a --reflink=auto -- "$install_dir/." "$work/prepare"
+install_wheel --prefix "$work/prepare" || abort_upgrade 1 prepare-wheel
+rm -rf -- "$work/prepare"
+
 cp -a -- "$install_dir" "$work/previous"
 service_stopped=1
 systemctl stop amused.service
 swapped=1
-# The daemon and login account need to read the package. Copy from a fresh
-# extraction to avoid inheriting permissions or links to a private uv cache.
-(
-    umask 022
-    exec uv pip install --offline --no-cache --link-mode copy --no-deps --reinstall \
-        --python "$install_dir/bin/python" "$wheel"
-)
+install_wheel --offline || abort_upgrade 1 install-wheel
 runuser -u "$service_user" -- timeout 15 env PYTHONDONTWRITEBYTECODE=1 \
     "$install_dir/bin/amused" sdk list --json >/dev/null
 if [[ $operator_existed == 0 ]]; then

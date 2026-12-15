@@ -17,7 +17,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from musegadget import config, identity, link_client, muse_api, tls
+from musegadget import config, identity, link_client, muse_api, service as sdk_service, tls
 from musegadget.executor import COMMAND_SPECS
 from musegadget.link_client import HttpStream, LinkSession, MessageDecoder, Outcome, encode_message
 from musegadget.pair import PairOutcome, PairResult
@@ -79,6 +79,41 @@ class WithState:
 
 
 class PairTests(WithState, unittest.TestCase):
+    @unittest.skipIf(os.geteuid() == 0, "requires a non-root service UID")
+    def test_local_pair_cli_explains_idless_record_and_preserves_existing_state(self):
+        save_pairing()
+        pairing_path = self.state / config.PAIRING_FILE
+        legacy = config.load_json(config.PAIRING_FILE)
+        del legacy["node_id"]
+        with patch.object(host, "_token_for_pairing") as provision:
+            for record, detail in ((legacy, host.NO_NODE_ID_RECOVERY),
+                                   ({**legacy, "node_id": ""}, "a pairing record already exists"),
+                                   ({**legacy, "refresh_token": ""}, "a pairing record already exists")):
+                config.save_json(config.PAIRING_FILE, record)
+                original = pairing_path.read_bytes()
+                for busy in (False, True):
+                    with self.subTest(detail=detail, busy=busy):
+                        lock = host.exclusive(self.state, os.O_DIRECTORY) if busy else contextlib.nullcontext()
+                        with lock, contextlib.redirect_stderr(io.StringIO()) as error:
+                            self.assertEqual(cli.main(["pair"]), 1)
+                        self.assertEqual(error.getvalue().strip(), f"amused: {detail}")
+                        self.assertEqual(pairing_path.read_bytes(), original)
+            pairing_path.chmod(0o640)
+            with patch.object(config, "load_json") as read, contextlib.redirect_stderr(io.StringIO()) as error:
+                self.assertEqual(cli.main(["pair"]), 1)
+            self.assertIn("private file", error.getvalue())
+            read.assert_not_called()
+            provision.assert_not_called()
+
+    def test_interrupted_sdk_record_survives_local_pair(self):
+        interrupted = self.state / ".pairing.next"
+        interrupted.touch(mode=0o600)
+        interrupted.write_bytes(b"interrupted setup")
+        with self.assertRaisesRegex(host.StateError, "interrupted SDK state"):
+            host.pair(self.state)
+        self.assertEqual(list(self.state.iterdir()), [interrupted])
+        self.assertEqual(interrupted.read_bytes(), b"interrupted setup")
+
     def test_rejected_token_can_be_replaced_without_overwriting_pairing(self):
         rejected = PairResult(PairOutcome.INVALID_SDK_TOKEN)
         with patch.object(host.sdk_pair, "pair", return_value=rejected):
@@ -182,6 +217,26 @@ class PairTests(WithState, unittest.TestCase):
             with self.assertRaisesRegex(host.StateError, "service account"):
                 host.prepare_state()
 
+    @unittest.skipIf(os.geteuid() == 0, "requires a non-root service UID")
+    def test_sdk_owned_directory_is_refused_before_pair_or_service_can_sweep_it(self):
+        stock = self.tmp / "stock"
+        with patch.object(config, "DEFAULT_STATE_DIR", stock), patch.dict(os.environ, AMUSED_STATE_DIR=str(stock)):
+            with self.assertRaisesRegex(host.StateError, "dedicated AMuseD directory"):
+                host.prepare_state()
+        self.assertFalse(stock.exists())
+
+        marker = self.state / config.OWNED_MARK_FILE
+        marker.touch(mode=0o600)
+        receipt = self.state / "commissioning.json"
+        receipt.write_text("previous receipt")
+        for path in (self.state, self.state / "amused"):
+            with patch.dict(os.environ, AMUSED_STATE_DIR=str(path)):
+                with self.assertRaisesRegex(host.StateError, "dedicated AMuseD directory"):
+                    host.prepare_state()
+        self.assertFalse((self.state / "amused").exists())
+        self.assertEqual(receipt.read_text(), "previous receipt")
+        self.assertTrue(marker.exists())
+
 
 class ServiceTests(WithState, unittest.IsolatedAsyncioTestCase):
     async def test_rotation_retries_same_credentials_under_lock_even_during_stop(self):
@@ -195,13 +250,16 @@ class ServiceTests(WithState, unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.object(host, "STATE_RETRY_SECONDS", 0.02))
         disk_full = True
         failed = asyncio.Event()
+        loop = asyncio.get_running_loop()
         save_json = config.save_json
 
-        def save(name, data):
+        def save(name, data, directory):
+            with host.exclusive(self.state / config.OWNER_LOCK_FILE, os.O_RDWR) as acquired:
+                self.assertFalse(acquired)
             if disk_full:
-                failed.set()
+                loop.call_soon_threadsafe(failed.set)
                 raise OSError(errno.ENOSPC, "No space left on device")
-            save_json(name, data)
+            save_json(name, data, directory)
 
         h = host.Host(self.state)
         with patch.object(config, "save_json", save):
@@ -225,7 +283,78 @@ class ServiceTests(WithState, unittest.IsolatedAsyncioTestCase):
                     await asyncio.wait_for(task, 2)
         refresh.assert_called_once()
         fetch.assert_not_called()
-        self.assertEqual(config.load_json(config.PAIRING_FILE)["refresh_token"], "new-refresh")
+        rotated = config.load_json(config.PAIRING_FILE)
+        self.assertEqual(rotated["refresh_token"], "new-refresh")
+        self.assertEqual(rotated["pairing_id"], config.pairing_owner(saved))
+
+    async def test_rotation_retries_directory_sync_after_rename_unless_record_changes(self):
+        for replace_while_waiting in (False, True):
+            with self.subTest(replace_while_waiting=replace_while_waiting):
+                svc = host.ShellService(save_pairing(), None)
+                saved = config.load_json(config.PAIRING_FILE)
+                tokens = {"access_token": "new-access", "refresh_token": "new-refresh"}
+                replacement = {**saved, "pairing_id": config.pairing_owner(saved), "refresh_token": "later-refresh"}
+                sync = os.fsync
+                save = config.save_json
+                dir_stat = self.state.stat()
+                sync_attempts = []
+
+                def fail_first_directory_sync(fd):
+                    if os.path.samestat(os.fstat(fd), dir_stat):
+                        with host.exclusive(self.state / config.OWNER_LOCK_FILE, os.O_RDWR) as acquired:
+                            self.assertFalse(acquired)
+                        sync_attempts.append(config.load_json(config.PAIRING_FILE))
+                        if len(sync_attempts) == 1:
+                            raise OSError(errno.EIO, "directory sync failed")
+                    sync(fd)
+
+                async def on_retry(service, seconds):
+                    self.assertIn("directory sync failed", service.persistence_error)
+                    if replace_while_waiting:
+                        with config.owner_lock():
+                            save(config.PAIRING_FILE, replacement)
+
+                with patch.object(muse_api, "refresh_device_token", return_value=(tokens, 200)) as refresh, \
+                        patch.object(config, "save_json", wraps=save) as write, \
+                        patch.object(os, "fsync", side_effect=fail_first_directory_sync), \
+                        patch.object(host.Service, "_sleep", on_retry):
+                    result = await svc._maybe_refresh(saved, force=True)
+                refresh.assert_called_once()
+                write.assert_called_once()
+                self.assertIsNone(svc.persistence_error)
+                self.assertEqual(sync_attempts[0]["refresh_token"], tokens["refresh_token"])
+                if replace_while_waiting:
+                    self.assertIsNone(result)
+                    self.assertEqual(len(sync_attempts), 1)
+                    self.assertEqual(config.load_json(config.PAIRING_FILE), replacement)
+                else:
+                    self.assertEqual(sync_attempts, [result, result])
+                    self.assertEqual(config.load_json(config.PAIRING_FILE), result)
+
+    async def test_changed_record_ends_rotation_retry_without_overwriting_current_tokens(self):
+        svc = host.ShellService(save_pairing(), None)
+        saved = config.load_json(config.PAIRING_FILE)
+        # Another writer can rotate tokens for the very same owner.
+        saved["pairing_id"] = "a" * 32
+        with config.owner_lock():
+            config.save_json(config.PAIRING_FILE, saved)
+        current = {**saved, "refresh_token": "updated-by-another-writer"}
+        tokens = {"access_token": "stale-access", "refresh_token": "stale-refresh"}
+        save_json = config.save_json
+
+        async def replace_while_waiting(service, seconds):
+            with config.owner_lock():
+                save_json(config.PAIRING_FILE, current)
+
+        with patch.object(muse_api, "refresh_device_token", return_value=(tokens, 200)) as refresh, \
+                patch.object(config, "save_json", side_effect=OSError(errno.ENOSPC, "disk full")) as writes, \
+                patch.object(host.Service, "_sleep", replace_while_waiting):
+            result = await svc._maybe_refresh(saved, force=True)
+        self.assertIsNone(result)
+        self.assertIsNone(svc.persistence_error)
+        self.assertEqual(config.load_json(config.PAIRING_FILE), current)
+        refresh.assert_called_once()
+        writes.assert_called_once()
 
     async def test_state_read_error_keeps_status_available_and_recovers(self):
         ident = identity.load_or_create()
@@ -257,10 +386,89 @@ class ServiceTests(WithState, unittest.IsolatedAsyncioTestCase):
 
     async def test_explicit_refresh_revocation_removes_pairing(self):
         svc = host.ShellService(save_pairing(), None)
+        config.save_json(config.ERROR_REPORT_FILE, {"pending": {"kind": "crash"}})
+        config.save_json("commissioning.json", {"previous": "receipt"})
         with patch.object(muse_api, "refresh_device_token", return_value=(None, 401)):
             result = await svc._maybe_refresh(config.load_json(config.PAIRING_FILE), force=True)
         self.assertIsNone(result)
         self.assertFalse((self.state / config.PAIRING_FILE).exists())
+        self.assertFalse((self.state / config.ERROR_REPORT_FILE).exists())
+        self.assertEqual(config.load_json("commissioning.json"), {"previous": "receipt"})
+
+    async def test_refresh_that_finishes_after_replacement_cannot_save_or_revoke(self):
+        svc = host.ShellService(save_pairing(), None)
+        saved = config.load_json(config.PAIRING_FILE)
+        for response in ((None, 401), ({"access_token": "obsolete", "refresh_token": "obsolete"}, 200)):
+            with self.subTest(status=response[1]):
+                with config.owner_lock():
+                    config.save_json(config.PAIRING_FILE, saved)
+
+                def replace_during_refresh(*args):
+                    config.save_pairing({**saved, "access_token": "replacement"})
+                    config.save_json(config.ERROR_REPORT_FILE, {"pending": {"kind": "new owner's report"}})
+                    return response
+
+                with patch.object(muse_api, "refresh_device_token", side_effect=replace_during_refresh):
+                    self.assertIsNone(await svc._maybe_refresh(saved, force=True))
+                current = config.load_json(config.PAIRING_FILE)
+                self.assertEqual(current["access_token"], "replacement")
+                self.assertNotEqual(config.pairing_owner(current), config.pairing_owner(saved))
+                self.assertEqual(config.load_json(config.ERROR_REPORT_FILE)["pending"]["kind"], "new owner's report")
+
+    async def test_rejection_of_earlier_tokens_keeps_same_owners_rotated_record(self):
+        svc = host.ShellService(save_pairing(), None)
+        saved = config.load_json(config.PAIRING_FILE)
+        rotated = {**saved, "pairing_id": config.pairing_owner(saved), "refresh_token": "current-refresh"}
+
+        def rotate_during_refresh(*args):
+            with config.owner_lock():
+                config.save_json(config.PAIRING_FILE, rotated)
+            return None, 401
+
+        with patch.object(muse_api, "refresh_device_token", side_effect=rotate_during_refresh):
+            self.assertIsNone(await svc._maybe_refresh(saved, force=True))
+        self.assertEqual(config.load_json(config.PAIRING_FILE), rotated)
+
+    async def test_stored_homelink_id_used_for_rotation_and_registration(self):
+        ident = save_pairing()
+        saved = config.load_json(config.PAIRING_FILE)
+        node_id = "homelink-" + ident.suffix
+        saved.update(node_id=node_id, access_token_saved_at=0, pairing_id="a" * 32)
+        with config.owner_lock():
+            config.save_json(config.PAIRING_FILE, saved)
+        h = host.Host(self.state)
+        observed = []
+
+        async def run_link(session, stop):
+            observed.append((session._device.node_id, h.status()["node_id"]))
+            h.stop()
+            return Outcome.STOPPED
+
+        vm = {"vm_id": "fixture", "vm_name": "fixture", "vm_auth_token": "fixture"}
+        tokens = {"access_token": "new-access", "refresh_token": "new-refresh"}
+        with patch.object(tls, "client_context"), patch.object(LinkSession, "run", run_link), \
+                patch.object(muse_api, "fetch_vms_with_status", return_value=([vm], 200)), \
+                patch.object(muse_api, "refresh_device_token", return_value=(tokens, 200)) as refresh:
+            async with asyncio.timeout(3):
+                await h.run()
+        self.assertEqual(refresh.call_args.args[1], node_id)
+        self.assertEqual(observed, [(node_id, node_id)])
+        rotated = config.load_json(config.PAIRING_FILE)
+        self.assertEqual(rotated["pairing_id"], saved["pairing_id"])
+        self.assertEqual(rotated["node_id"], node_id)
+
+    async def test_missing_node_id_preserves_pairing_and_explains_recovery(self):
+        save_pairing()
+        saved = config.load_json(config.PAIRING_FILE)
+        del saved["node_id"]
+        with config.owner_lock():
+            config.save_json(config.PAIRING_FILE, saved)
+        h = host.Host(self.state)
+        with patch.object(host, "ShellService") as service:
+            with self.assertRaisesRegex(host.StateError, "no node id.*Move pairing.json to private storage.*amused pair"):
+                await h._run_saved()
+            service.assert_not_called()
+        self.assertEqual(config.load_json(config.PAIRING_FILE), saved)
 
     async def test_real_sdk_loop_and_broker_observe_commissioning_and_revocation(self):
         register = asyncio.Event()
@@ -417,6 +625,57 @@ class PublicationTests(WithState, unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.object(LinkSession, "_handshake", AsyncMock(return_value=transport)))
         self.enterContext(patch.object(LinkSession, "_read_muse_name", AsyncMock()))
 
+    async def test_new_owner_ends_local_routing_and_must_pass_host_identity_checks(self):
+        ident = save_pairing()
+        h = host.Host(self.state)
+        api = host.OperatorAPI(h)
+        provider = self.Provider()
+        provider.writer.clear()
+        h.providers.replace(provider, {"commands": {"test.answer": {"description": "Return an integer"}}})
+        old, new = self.Link(), self.Link()
+        self.use_links(old, new)
+        self.enterContext(patch.object(sdk_service, "OWNER_POLL_S", 0.02))
+        self.enterContext(patch.object(host, "POLL_SECONDS", 0.01))
+        self.enterContext(patch.object(host, "STATE_RETRY_SECONDS", 0.01))
+        self.enterContext(patch.object(tls, "client_context"))
+        vm = {"vm_id": "fixture", "vm_name": "fixture", "vm_auth_token": "fixture"}
+        fetch = self.enterContext(patch.object(muse_api, "fetch_vms_with_status", return_value=([vm], 200)))
+        saved = config.load_json(config.PAIRING_FILE)
+        async with asyncio.timeout(3):
+            task = asyncio.create_task(h.run())
+            try:
+                register = await old.outbound.get()
+                old.inbound.put_nowait({"id": register["id"], "ok": True})
+                await h.service.shell.session.registered.wait()
+                self.assertIs(api.session(), h.service.shell.session)
+                call = asyncio.create_task(asyncio.to_thread(h.service.run_command, "test.answer", {}, 1000))
+                await provider.waiting.wait()
+
+                # Change owner before the waiting provider acquires its writer.
+                wrong_id = f"gadget-{int(ident.suffix, 16) ^ 1:06x}"
+                config.save_pairing({**saved, "node_id": wrong_id})
+                self.assertFalse(h.status()["registered"])
+                with self.assertRaisesRegex(host.RpcError, "not registered"):
+                    api.session()
+                provider.writer.set()
+                self.assertIn("unavailable", (await call)["error"])
+                self.assertEqual(provider.received, [])
+                while h.status()["state"] != "error":
+                    await asyncio.sleep(0.005)
+                self.assertIn("does not match its identity", h.status()["detail"])
+                fetch.assert_called_once()
+
+                config.save_pairing({**saved, "node_id": "homelink-" + ident.suffix})
+                register = await new.outbound.get()
+                new.inbound.put_nowait({"id": register["id"], "ok": True})
+                await h.service.shell.session.registered.wait()
+                self.assertEqual(h.status()["node_id"], "homelink-" + ident.suffix)
+                self.assertTrue(h.status()["registered"])
+            finally:
+                h.stop()
+                provider.writer.set()
+                await task
+
     async def test_sdk_session_admission_reconnect_and_fast_restart(self):
         h = host.Host(self.state)
         h.identity = save_pairing()
@@ -434,7 +693,8 @@ class PublicationTests(WithState, unittest.IsolatedAsyncioTestCase):
                   "params": {"x": 1}, "timeout_ms": 1000}
 
         async with asyncio.timeout(3), asyncio.TaskGroup() as tasks:
-            link = tasks.create_task(h.service._session(vm, {}))
+            pairing = config.load_json(config.PAIRING_FILE)
+            link = tasks.create_task(h.service._session(vm, pairing))
             register = await first.outbound.get()
             self.assertEqual(sorted(register["params"]["commands_v2"]), both)
             self.assertEqual(h.status()["catalog"], {"local": both, "acknowledged": [],
@@ -493,7 +753,7 @@ class PublicationTests(WithState, unittest.IsolatedAsyncioTestCase):
                 await anext(stream)
             self.assertEqual(h.status()["catalog"]["acknowledged"], [])
 
-            new_link = tasks.create_task(h.service._session(vm, {}))
+            new_link = tasks.create_task(h.service._session(vm, pairing))
             new_register = await second.outbound.get()
             self.assertEqual(sorted(new_register["params"]["commands_v2"]), both + ["test.new"])
             second.inbound.put_nowait({"id": new_register["id"], "ok": True})
@@ -604,8 +864,9 @@ class PublicationTests(WithState, unittest.IsolatedAsyncioTestCase):
         svc.shell.providers.replace(self.Provider(), {"commands": {"test.keep": {"description": "Keep"}}})
         self.use_links(link_client._UpgradeRejected(401), link_client._UpgradeRejected(403), ConnectionError())
         vm = {"vm_id": "fixture", "vm_name": "fixture", "vm_auth_token": "fixture"}
+        pairing = config.load_json(config.PAIRING_FILE)
         for expected in (Outcome.AUTH_REJECTED, Outcome.FORBIDDEN, Outcome.CLOSED):
-            self.assertIs((await svc._session(vm, {}))[0], expected)
+            self.assertIs((await svc._session(vm, pairing))[0], expected)
             self.assertEqual(set(svc.shell.specs()), {"test.keep", "system.run"})
             self.assertEqual(svc.shell.rejected, {})
 

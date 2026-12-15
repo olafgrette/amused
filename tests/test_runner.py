@@ -109,8 +109,11 @@ class RunnerTests(unittest.TestCase):
         service = ShellService(Identity("02:00:00:00:00:01"), None)
         vm = {"vm_id": "fixture", "vm_name": "fixture", "vm_auth_token": "fixture"}
         self.enterContext(patch.dict(os.environ, {config.STATE_DIR_ENV: str(self.tmp)}))
+        pairing = {"node_id": service.identity.node_id, "access_token": "fixture-access",
+                   "refresh_token": "fixture-refresh"}
+        config.save_json(config.PAIRING_FILE, pairing, self.tmp)
         with patch.object(LinkSession, "run", fake_transport), patch.object(LinkSession, "send", result):
-            asyncio.run(service._session(vm, {}))
+            asyncio.run(service._session(vm, pairing))
         result.assert_awaited_once()
         reply, = result.await_args.args
         self.assertEqual((reply["method"], reply["id"], reply["ok"]),
@@ -246,7 +249,7 @@ class RunnerTests(unittest.TestCase):
         svc = ShellService(Identity("02:00:00:00:00:01"), None)
         registered = threading.Event()
         registered.set()
-        svc.shell.session = SimpleNamespace(registered=registered)
+        svc.shell.session = SimpleNamespace(registered=registered, owned=lambda: True)
         with socket.socket(socket.AF_UNIX) as listener, ThreadPoolExecutor(1) as workers:
             listener.bind(str(self.path))
             listener.listen()

@@ -28,6 +28,8 @@ _NODE = re.compile(r"(?:gadget|homelink)-[0-9a-f]{6}")
 _MAC = re.compile(r"[0-9a-f]{2}(?::[0-9a-f]{2}){5}")
 _META = "attempt.json"
 _LOCK = "client.lock"
+# save_json uses an exclusive random sibling for files outside the SDK owner lock.
+_STAGE_TMP = re.compile(r"\.(?:attempt|identity)\.json\.[0-9a-f]{16}\.tmp")
 # Only these protocol errors can be printed. A different helper may return
 # credentials or terminal escapes instead of a diagnostic.
 _TARGET_ERRORS = {
@@ -38,6 +40,7 @@ _TARGET_ERRORS = {
     "commissioning state does not match the target identity",
     commissioning.TOKEN_REQUIRED,
     commissioning.TOKEN_CONFIGURED,
+    commissioning.SDK_CONFLICT,
     "invalid commissioning request",
     "the SDK token is not valid; copy it again from gadgets.muse.ai",
     "SDK token is empty or unreadable",
@@ -56,6 +59,8 @@ _TARGET_ERRORS = {
     "saved pairing is missing its identity",
     "Saved pairing has an invalid token timestamp.",
     "Saved pairing lacks device tokens.",
+    config.NO_NODE_ID,
+    host.NO_NODE_ID_RECOVERY,
 }
 
 
@@ -170,7 +175,7 @@ def _request(hostname, attempt, op, *, node=None, pairing=None, sdk_token=None):
                 or type(reply.get("gadget_node_ids")) is not bool
                 or type(reply.get("custom_server_hosts")) is not bool):
             raise Unconfirmed("invalid target reservation settings")
-        prefix = identity.NODE_ID_PREFIX if reply["gadget_node_ids"] else identity.LEGACY_NODE_ID_PREFIX
+        prefix = identity.NODE_ID_PREFIX if reply["gadget_node_ids"] else commissioning.LEGACY_NODE_PREFIX
         if prefix + identity.Identity(ident["mac"]).suffix != reply["node_id"]:
             raise Unconfirmed("target reservation has inconsistent identity and node ID")
     elif not ((state == "pending" and op == "attempt-status")
@@ -246,6 +251,24 @@ def _read_record(path):
     return decode_json_object(data)
 
 
+def _staged_pairing(stage, node):
+    # The caller holds the client lock inherited by the BLE worker and has
+    # matched the BLE-started manifest to this target's pending reservation.
+    names = [name for name in (config.PAIRING_FILE, *commissioning.PAIRING_SCRATCH) if _private_file(stage / name)]
+    if not names:
+        return None
+    # The SDK authenticates the credentials and publishes .pairing.next with
+    # an owner ID before renaming it to pairing.json. A .tmp can be partial.
+    if len(names) != 1 or names[0] not in (config.PAIRING_FILE, commissioning.NEXT_PAIRING):
+        raise ValueError("incomplete or conflicting SDK pairing files")
+    name, = names
+    pairing = _read_record(stage / name)
+    if (pairing is None or pairing.get("node_id") != node or not commissioning._valid_record(pairing)
+            or (name == commissioning.NEXT_PAIRING and "pairing_id" not in pairing)):
+        raise ValueError("staged pairing record is invalid or belongs to another node")
+    return pairing
+
+
 def _save_meta(stage, meta):
     _private_file(stage / (_META + ".tmp"))
     config.save_json(_META, meta, stage)
@@ -298,7 +321,6 @@ def _stage(hostname, attempt, *, fresh):
 def _pair_env(stage, reservation):
     previous = _sdk_env()
     settings = {"AMUSED_STATE_DIR": str(stage), config.STATE_DIR_ENV: str(stage),
-                config.GADGET_NODE_ID_ENV: "1" if reservation["gadget_node_ids"] else "0",
                 config.CUSTOM_SERVER_HOSTS_ENV: "1" if reservation["custom_server_hosts"] else "0"}
     try:
         for key in previous:
@@ -312,18 +334,22 @@ def _pair_env(stage, reservation):
 
 
 def _check_before_ble(stage):
-    if any(_private_file(stage / name) for name in (config.PAIRING_FILE, config.PAIRING_FILE + ".tmp")):
+    if any(_private_file(stage / name) for name in (config.PAIRING_FILE, *commissioning.PAIRING_SCRATCH)):
         raise ValueError("unexpected pairing record before the first Bluetooth setup")
+    # This stage predates the SDK writer. Its owned-state marker would let
+    # save_pairing sweep the manifest, lock and any unrelated files.
+    if any(_private_file(stage / name) for name in (config.OWNED_MARK_FILE, config.OWNER_LOCK_FILE,
+                                                    config.ERROR_REPORT_FILE)):
+        raise ValueError("unexpected SDK state before the first Bluetooth setup")
 
 
 def _pair(stage, meta, reservation):
     _check_before_ble(stage)
-    meta["node_id"] = reservation["node_id"]
-    _save_meta(stage, meta)
     with _pair_env(stage, reservation):
         for name in (config.IDENTITY_FILE, config.IDENTITY_FILE + ".tmp", config.SDK_TOKEN_FILE):
             _private_file(stage / name)
         config.save_json(config.IDENTITY_FILE, reservation["identity"], stage)
+        (stage / (config.IDENTITY_FILE + ".tmp")).unlink(missing_ok=True)
         fd = os.open(stage / config.SDK_TOKEN_FILE, os.O_TRUNC | os.O_NOFOLLOW | os.O_CREAT | os.O_WRONLY, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
             stream.write(reservation["sdk_token"] + "\n")
@@ -340,10 +366,13 @@ def _pair(stage, meta, reservation):
 def _clear(stage, *, trusted, locked):
     if trusted:
         # Keep the manifest until removal of the credential files is durable.
-        for name in (config.PAIRING_FILE, config.IDENTITY_FILE, config.SDK_TOKEN_FILE):
+        for name in (config.PAIRING_FILE, *commissioning.PAIRING_SCRATCH, config.OWNER_LOCK_FILE,
+                     config.IDENTITY_FILE, config.IDENTITY_FILE + ".tmp",
+                     config.SDK_TOKEN_FILE, config.SDK_TOKEN_FILE + ".tmp", _META + ".tmp"):
             (stage / name).unlink(missing_ok=True)
-            (stage / (name + ".tmp")).unlink(missing_ok=True)
-        (stage / (_META + ".tmp")).unlink(missing_ok=True)
+        for path in stage.iterdir():
+            if _STAGE_TMP.fullmatch(path.name):
+                path.unlink()
         commissioning._sync_directory(stage)
         (stage / _META).unlink()
         (stage / _LOCK).unlink()
@@ -404,12 +433,25 @@ def _run(hostname, attempt, stage, meta, *, locked, fresh, release):
         node = reply["node_id"]
         if release:
             if not before_ble:
-                print("Releasing this reservation can leave an orphaned gadget in Muse.", file=sys.stderr)
+                print("Releasing this reservation can discard staged credentials and leave an orphaned gadget in Muse.",
+                      file=sys.stderr)
             reply = _request(hostname, attempt, "release", node=node)
         else:
             if before_ble:
+                meta["node_id"] = node
+                _save_meta(stage, meta)
+                if not reply["gadget_node_ids"]:
+                    command = f"amused pair --remote {shlex.quote(hostname)}"
+                    print(f"This reservation requires {node}. New Bluetooth setup requires a gadget- node ID. "
+                          f"Run {command} --release {attempt}, configure or upgrade the target to reserve gadget- "
+                          f"IDs, then run {command} again.", file=sys.stderr)
+                    return 1
                 _pair(stage, meta, reply)
-            pairing = _read_record(stage / config.PAIRING_FILE) if trusted else None
+            try:
+                pairing = _staged_pairing(stage, node) if trusted else None
+            except (ValueError, OSError) as exc:
+                raise ValueError(f"{exc}. Inspect and back up the private laptop stage at {stage} before "
+                                 f"using --release {attempt} to discard its files.") from exc
             if pairing is None:
                 if stage is not None and not trusted:
                     print("The laptop stage is incomplete. Preserve its files for recovery.", file=sys.stderr)
@@ -417,8 +459,6 @@ def _run(hostname, attempt, stage, meta, *, locked, fresh, release):
                 print(f"To abandon this pending attempt, run amused pair --remote {shlex.quote(hostname)} "
                       f"--release {attempt}", file=sys.stderr)
                 return 1
-            if pairing.get("node_id") != node or config.pairing_problem(pairing):
-                raise ValueError("staged pairing record is invalid or belongs to another node")
             reply = _import(hostname, attempt, node, pairing)
     state = reply["state"]
     if state == "unknown":

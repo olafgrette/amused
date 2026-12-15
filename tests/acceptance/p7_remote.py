@@ -41,6 +41,7 @@ TIMEOUT = 15
 AMUSED = Path(sys.executable).with_name("amused")
 TARGET_MAC = "02:01:02:aa:bb:cc"
 TARGET_NODE = "gadget-aabbcc"
+TARGET_VM = "p7-vm"
 TARGET_TOKEN = "mgst_" + "T" * 42 + "A"
 LAPTOP_TOKEN = "mgst_" + "L" * 42 + "A"
 ISSUED = {"access_token": "p7-issued-access", "refresh_token": "p7-issued-refresh"}
@@ -211,18 +212,31 @@ def install_ble_fixture():
         require(ident.mac == TARGET_MAC and ident.setup_node_id == TARGET_NODE,
                 "BLE offered the wrong target identity")
         on_open(sdk_pair.SetupWindow(ident.ble_name, 10, True))
-        with patch.object(muse_api, "fetch_vms_with_status", return_value=([{}], 200)):
+
+        def stop_laptop():
+            # The harness owns this fresh group. Stop both the CLI and SDK worker.
+            require(os.getpgrp() == os.getppid(), "unexpected SDK process group")
+            os.killpg(os.getpgrp(), signal.SIGKILL)
+
+        with patch.object(muse_api, "fetch_vms_with_status", return_value=([{}], 200)), ExitStack() as cuts:
+            if (root / "cut-before-publish").exists():
+                replace = os.replace
+
+                def interrupt(src, dst):
+                    replace(src, dst)
+                    if dst == stage / ".pairing.next":
+                        event(root, "ble", stage=str(stage))
+                        stop_laptop()
+
+                cuts.enter_context(patch.object(os, "replace", interrupt))
             sdk_pair._verify_and_save(
-                Credentials(**ISSUED, username="p7", api_url="", api_url_v2="", noise_host=""),
+                Credentials(**ISSUED, username="p7", api_url="", api_url_v2="", noise_host="", preferred_vm_id=TARGET_VM),
                 lambda save: save(), sdk_token=config.sdk_token(), node_id=ident.setup_node_id)
         for name in (config.PAIRING_FILE, config.IDENTITY_FILE, config.SDK_TOKEN_FILE):
             require((stage / name).stat().st_mode & 0o077 == 0, "shared BLE staging file")
         event(root, "ble", stage=str(stage))
         if (root / "lose-stage").exists():
-            # The harness owns this fresh process group. End both the laptop CLI
-            # and its SDK child at the instant credentials exist only in staging.
-            require(os.getpgrp() == os.getppid(), "unexpected SDK process group")
-            os.killpg(os.getpgrp(), signal.SIGKILL)
+            stop_laptop()
         return sdk_pair.PairResult(sdk_pair.PairOutcome.PAIRED)
 
     sdk_pair.pair = fake_ble
@@ -263,8 +277,7 @@ def target_command(root):
     target = root / "target"
     state = target / "gadget"
     env = fixture_env(target)
-    env.update(AMUSED_STATE_DIR=str(state), AMUSED_SOCKET=str(target / "control.sock"),
-               MUSEGADGET_STATE_DIR=str(state), MUSEGADGET_GADGET_NODE_ID="1")
+    env.update(AMUSED_STATE_DIR=str(state), AMUSED_SOCKET=str(target / "control.sock"), MUSEGADGET_STATE_DIR=str(state))
     data = sys.stdin.buffer.read(MAX_FRAME + 1)
     require(len(data) <= MAX_FRAME, "oversized fixture request")
     request = json.loads(data)
@@ -296,6 +309,7 @@ def target_command(root):
 
 def seed(home, mac, token):
     state = home / "gadget"
+    state.mkdir(mode=0o700)  # AMuseD owns this directory, as in host.prepare_state().
     config.save_json(config.IDENTITY_FILE, {"mac": mac}, state)
     path = state / config.SDK_TOKEN_FILE
     with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
@@ -392,6 +406,8 @@ class RemotePairTests(unittest.TestCase):
         self.assertEqual(hashlib.sha256((self.target / config.PAIRING_FILE).read_bytes()).hexdigest(),
                          rotation["digest"], "recovery changed the rotated record")
         self.assertEqual(pairing["node_id"], TARGET_NODE)
+        self.assertRegex(pairing["pairing_id"], r"^[0-9a-f]{32}$")
+        self.assertEqual(pairing["preferred_vm_id"], TARGET_VM)
         self.assertEqual(config.load_json(config.IDENTITY_FILE, self.target), {"mac": TARGET_MAC})
 
     def test_lost_staged_record_before_import(self):
@@ -425,6 +441,26 @@ class RemotePairTests(unittest.TestCase):
         self.assertNotIn("import", ops)
         self.assertEqual(len(self.events("ble")), 1)
         self.assertFalse((self.target / config.PAIRING_FILE).exists())
+
+    def test_resume_after_sdk_wrote_next_pairing(self):
+        (self.root / "cut-before-publish").touch()
+        code, output = self.pair()
+        self.assertEqual(code, -signal.SIGKILL, output)
+        attempt = self.attempt()
+        stage, = self.events("ble")
+        path = Path(stage["stage"])
+        self.assertFalse((path / config.PAIRING_FILE).exists())
+        issued = config.load_json(".pairing.next", path)
+        require(issued and issued.get("refresh_token") == ISSUED["refresh_token"], "SDK recovery copy missing")
+        code, output = self.pair("--resume", attempt)
+        self.assertEqual(code, 0, output)
+        self.assertIn("committed", output.lower())
+        self.assertFalse(path.exists())
+        saved = config.load_json(config.PAIRING_FILE, self.target)
+        self.assertEqual(saved["pairing_id"], issued["pairing_id"])
+        self.assertEqual(saved["node_id"], TARGET_NODE)
+        self.assertEqual(len(self.events("ble")), 1)
+        self.assertEqual([r["op"] for r in self.events("request")].count("import"), 1)
 
 
 if __name__ == "__main__":

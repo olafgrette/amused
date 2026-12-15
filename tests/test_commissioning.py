@@ -13,7 +13,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from musegadget import config, muse_api, pair as sdk_pair, tls
+from musegadget import config, error_report, muse_api, pair as sdk_pair, tls
 from musegadget.ble_setup import Credentials
 from musegadget.link_client import LinkSession, Outcome
 
@@ -27,7 +27,7 @@ class TargetTests(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.dict(os.environ, {
             "AMUSED_STATE_DIR": str(self.state), "AMUSED_SDK_TOKEN": self.token,
             config.STATE_DIR_ENV: str(self.state), config.SDK_TOKEN_ENV: "",
-            config.GADGET_NODE_ID_ENV: "1", config.CUSTOM_SERVER_HOSTS_ENV: "0",
+            config.CUSTOM_SERVER_HOSTS_ENV: "0",
         }))
         self.attempt = target.new_attempt_id()
 
@@ -36,14 +36,15 @@ class TargetTests(unittest.IsolatedAsyncioTestCase):
             "op": op, "attempt_id": self.attempt if attempt is None else attempt, **fields,
         })
 
-    def import_request(self, reservation):
+    def import_request(self, reservation, *, preferred_vm_id=""):
         # Let the pinned SDK construct the record exactly as it does after BLE.
-        credentials = Credentials("fixture-access-only", "fixture-refresh-only", "", "", "", "")
-        with patch.object(muse_api, "fetch_vms_with_status", return_value=([{}], 200)), \
-                patch.object(config, "save_json") as save:
-            sdk_pair._verify_and_save(credentials, lambda write: write(), self.token, reservation["node_id"])
-        name, record = save.call_args.args
-        self.assertEqual(name, config.PAIRING_FILE)
+        credentials = Credentials("fixture-access-only", "fixture-refresh-only", "", "", "", "", preferred_vm_id)
+        with tempfile.TemporaryDirectory() as stage, patch.dict(os.environ, {config.STATE_DIR_ENV: stage}), \
+                patch.object(muse_api, "fetch_vms_with_status", return_value=([{}], 200)):
+            sdk_pair._verify_and_save(credentials, lambda write: write(), node_id=reservation["node_id"],
+                                      sdk_token=self.token)
+            record = config.load_json(config.PAIRING_FILE)
+        self.assertRegex(record["pairing_id"], r"^[a-f0-9]{32}$")
         record["access_token_saved_at"] = 0
         return {"op": "import", "attempt_id": reservation["attempt_id"],
                 "node_id": reservation["node_id"], "pairing": record}
@@ -84,7 +85,7 @@ class TargetTests(unittest.IsolatedAsyncioTestCase):
 
     def test_damaged_files_and_existing_pairing_are_preserved(self):
         for name in (config.PAIRING_FILE, config.IDENTITY_FILE, config.SDK_TOKEN_FILE,
-                     config.PAIRING_FILE + ".tmp", target.JOURNAL):
+                     config.PAIRING_FILE + ".tmp", ".pairing.next", ".pairing.next.tmp", target.JOURNAL):
             with self.subTest(name=name):
                 path = self.state / name
                 path.touch(mode=0o600)
@@ -118,14 +119,26 @@ class TargetTests(unittest.IsolatedAsyncioTestCase):
             config.save_json(config.PAIRING_FILE, {**record, "node_id": "gadget-bad"}, self.state)
             self.assertEqual(self.request("reserve"), {"error": "saved pairing does not match its identity"})
             config.save_json(config.PAIRING_FILE, record, self.state)
-            self.assertEqual(self.request("reserve"), {"error": "a pairing record already exists"})
+            busy = self.request("reserve")
+            self.assertIn(config.NO_NODE_ID, busy["error"])
+            self.assertIn("back up its private state", busy["error"])
+        self.assertEqual(self.request("reserve"), busy)
         self.assertEqual(config.load_json(config.PAIRING_FILE), record)
         self.assertEqual(host._saved_identity(self.state, None), ident)
         self.assertFalse((self.state / target.JOURNAL).exists())
 
+    def test_reserve_preserves_stored_node_for_both_prefixes(self):
+        ident = host.identity.load_or_create(self.state)
+        for prefix in ("homelink-", "gadget-"):
+            record = {"access_token": "fixture-access", "refresh_token": "fixture-refresh",
+                      "node_id": prefix + ident.suffix}
+            config.save_json(config.PAIRING_FILE, record, self.state)
+            self.assertEqual(self.request("reserve"), {"error": "a pairing record already exists"})
+            self.assertEqual(config.load_json(config.PAIRING_FILE, self.state), record)
+
     def test_import_requires_attempt_node_sdk_token_and_valid_sdk_record(self):
         offer = self.request("reserve")
-        good = self.import_request(offer)
+        good = self.import_request(offer, preferred_vm_id="vm/fixture-1")
         record = good["pairing"]
         wrong = "homelink-" + good["node_id"].split("-")[1]
         invalid = [
@@ -139,6 +152,7 @@ class TargetTests(unittest.IsolatedAsyncioTestCase):
             {**good, "pairing": {**record, "noise_host": "not-muse.invalid"}},
             {**good, "pairing": {**record, "api_url_v2": "https://not-muse.invalid"}},
             {**good, "pairing": {**record, target.ATTEMPT_KEY: self.attempt}},
+            {**good, "pairing": {**record, "extra": True}},
             {"op": "reserve", "attempt_id": self.attempt, "sdk_token": self.token},
         ]
         for request in invalid:
@@ -153,6 +167,124 @@ class TargetTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.request("attempt-status")["state"], "pending")
         self.assertFalse((self.state / config.PAIRING_FILE).exists())
         self.assertNotIn(record["refresh_token"], (self.state / target.JOURNAL).read_text())
+
+    def test_optional_fields_checked_on_import_and_crash_recovery(self):
+        request = self.import_request(self.request("reserve"), preferred_vm_id="~" * 64)
+        path = self.state / config.PAIRING_FILE
+        for field, invalid in (
+            ("pairing_id", [None, 7, "", "a" * 31, "A" * 32, "token-" + "a" * 32]),
+            ("preferred_vm_id", [None, 7, "", "a" * 65, "a b", "a\n", "a\x7f", "é"]),
+            ("unknown", [True]),
+        ):
+            for value in invalid:
+                with self.subTest(field=field, value=value):
+                    record = {**request["pairing"], field: value}
+                    self.assertEqual(target.handle_request(self.state, {**request, "pairing": record}),
+                                     {"error": "invalid target pairing record"})
+                    self.assertFalse(path.exists())
+                    config.save_json(config.PAIRING_FILE, {**record, target.ATTEMPT_KEY: self.attempt}, self.state)
+                    self.assertEqual(self.request("attempt-status"),
+                                     {"error": "pairing conflicts with the pending commissioning attempt"})
+                    self.assertFalse(config.load_json(target.JOURNAL)["closed"])
+                    path.unlink()
+        self.assertEqual(target.handle_request(self.state, request)["state"], "committed")
+        self.assertEqual(config.load_json(config.PAIRING_FILE), {**request["pairing"], target.ATTEMPT_KEY: self.attempt})
+
+    def test_legacy_commissioning_import_recovered_with_original_node(self):
+        offer = self.request("reserve")
+        journal = config.load_json(target.JOURNAL)
+        node = "homelink-" + offer["node_id"].split("-")[1]
+        journal["pending"]["node_id"] = node
+        config.save_json(target.JOURNAL, journal)
+        request = self.import_request({**offer, "node_id": node})
+        del request["pairing"]["pairing_id"]  # The earlier SDK's issued record.
+        self.interrupt_import(request, before_rename=False)
+        receipt = {"state": "committed", "attempt_id": self.attempt, "node_id": node}
+        self.assertEqual(self.request("attempt-status"), receipt)
+        self.assertEqual(self.request("reserve"), receipt)
+        saved = config.load_json(config.PAIRING_FILE)
+        self.assertEqual(saved, {**request["pairing"], target.ATTEMPT_KEY: self.attempt})
+        rotated = {**saved, "pairing_id": config.pairing_owner(saved), "refresh_token": "rotated-refresh"}
+        config.save_json(config.PAIRING_FILE, rotated)
+        self.assertIsNone(target.recover_for_host(self.state, rotated))
+        for bad in ({"pairing_id": ["bad"]}, {"preferred_vm_id": "bad id"}):
+            damaged = {**rotated, **bad}
+            config.save_json(config.PAIRING_FILE, damaged)
+            with self.assertRaisesRegex(host.StateError, "invalid target pairing record"):
+                target.recover_for_host(self.state, damaged)
+            self.assertEqual(self.request("attempt-status"), receipt)
+
+    def test_crash_report_cleared_under_owner_lock_before_import_receipt(self):
+        previous = self.attempt
+        self.request("reserve")
+        released = self.request("release")
+        self.attempt = target.new_attempt_id()
+        request = self.import_request(self.request("reserve"))
+        self.enterContext(patch.dict(os.environ, {error_report.ENABLE_ENV: "1"}))
+        with error_report.watch_run("fixture", self.state):
+            run = config.load_json(config.ERROR_REPORT_FILE)["run"]
+            config.save_json(config.ERROR_REPORT_FILE, {"pending": {"reason": "prior-owner"},
+                                                        "run": {**run, "count": 2}})
+            with patch.object(config, "_drop_pending_report", side_effect=OSError("interrupted")):
+                self.assertIn("error", target.handle_request(self.state, request))
+            self.assertEqual(config.load_json(target.JOURNAL)["pending"]["attempt_id"], self.attempt)
+            clear_pending = config._drop_pending_report
+
+            def check_lock(directory):
+                with host.exclusive(directory / config.OWNER_LOCK_FILE, os.O_RDWR) as acquired:
+                    self.assertFalse(acquired)
+                clear_pending(directory)
+
+            with patch.object(config, "_drop_pending_report", side_effect=check_lock):
+                self.assertEqual(self.request("attempt-status")["state"], "committed")
+            self.assertEqual(config.load_json(config.ERROR_REPORT_FILE), {"run": {**run, "count": 0}})
+            self.assertIsNone(error_report.pending_message(self.state))
+        self.assertEqual(self.request("attempt-status", previous), released)
+        self.assertEqual(config.load_json(config.PAIRING_FILE), {**request["pairing"], target.ATTEMPT_KEY: self.attempt})
+
+    def test_import_checks_for_stock_sdk_writer_under_owner_lock(self):
+        request = self.import_request(self.request("reserve"))
+        owner_lock = config.owner_lock
+        for name in (".pairing.next", ".pairing.next.tmp"):
+            with self.subTest(name=name):
+                path = self.state / name
+
+                @contextlib.contextmanager
+                def after_writer(directory):
+                    with owner_lock(directory):
+                        # A stock writer won the SDK lock after AMuseD reserved.
+                        path.touch(mode=0o600)
+                        path.write_bytes(b"another-writers-only-copy")
+                        yield
+
+                with patch.object(config, "owner_lock", after_writer):
+                    self.assertEqual(target.handle_request(self.state, request), {"error": target.SDK_CONFLICT})
+                for op in ("release", "reserve"):
+                    self.assertEqual(self.request(op), {"error": target.SDK_CONFLICT})
+                self.assertEqual(self.request("attempt-status")["state"], "pending")
+                self.assertFalse((self.state / config.PAIRING_FILE).exists())
+                self.assertEqual(path.read_bytes(), b"another-writers-only-copy")
+                path.unlink()
+        self.assertEqual(target.handle_request(self.state, request)["state"], "committed")
+
+    def test_receipt_recovery_preserves_conflicting_sdk_records(self):
+        request = self.import_request(self.request("reserve"))
+        self.interrupt_import(request, before_rename=False)
+        saved = config.load_json(config.PAIRING_FILE)
+        for name in (".pairing.next", ".pairing.next.tmp", "pairing.json.tmp"):
+            with self.subTest(name=name):
+                path = self.state / name
+                path.touch(mode=0o600)
+                path.write_bytes(b"another-writers-only-copy")
+                for op in ("attempt-status", "release"):
+                    self.assertEqual(self.request(op), {"error": target.SDK_CONFLICT})
+                with self.assertRaises(host.StateError):
+                    target.recover_for_host(self.state, saved)
+                self.assertEqual(path.read_bytes(), b"another-writers-only-copy")
+                self.assertEqual(config.load_json(config.PAIRING_FILE), saved)
+                self.assertFalse(config.load_json(target.JOURNAL)["closed"])
+                path.unlink()
+        self.assertEqual(self.request("attempt-status")["state"], "committed")
 
     def test_local_and_remote_pairing_exclude_each_other(self):
         self.request("reserve")

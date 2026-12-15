@@ -1,6 +1,8 @@
-"""Offline stub tests for systemd/upgrade-paired-host. No root or units."""
+"""Offline upgrade tests with a local service fixture. No root or units."""
+import json
 import os
 import pwd
+import shutil
 import signal
 import subprocess
 import sys
@@ -63,7 +65,7 @@ action=$1; shift
 unit=${1:-}
 case "$action" in
   is-active) [[ -f "$state/active-$unit" ]] ;;
-  stop) rm -f "$state/active-$unit" ;;
+  stop) touch "$state/stopped-$unit"; rm -f "$state/active-$unit" ;;
   start|restart) touch "$state/active-$unit" ;;
   *) exit 2 ;;
 esac
@@ -83,22 +85,33 @@ exec /usr/bin/install "$@"
 '''
 
 UV = '''#!/usr/bin/env bash
-python_path="" wheel=""
+set -eu
+python_path="" prefix="" wheel="" offline=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --python) python_path=$2; shift 2 ;;
+    --prefix) prefix=$2; shift 2 ;;
+    --offline) offline=1; shift ;;
     *) wheel=$1; shift ;;
   esac
 done
 base=$(basename -- "$wheel")
-case "$base" in
-  *badstage*) exit 1 ;;
-  *slow*) sleep 30 ;;
-esac
-env_root=$(dirname -- "$python_path")/..
+active="$AMUSED_UPGRADE_ROOT/state/active-amused.service"
+if [[ -n $prefix ]]; then
+  [[ -f $active ]]
+  env_root=$prefix
+  case "$base" in
+    *badstage*) exit 1 ;;
+    *slow*) sleep 30 ;;
+  esac
+else
+  [[ $offline == 1 && ! -e $active ]]
+  env_root=$(dirname -- "$python_path")/..
+fi
 mkdir -p "$env_root/lib/amused/new_package"
 touch "$env_root/lib/amused/new_package/__init__.py"
 printf '%s' "$base" > "$env_root/installed.txt"
+[[ -n $prefix || $base != *badinstall* ]]
 '''
 
 
@@ -129,8 +142,8 @@ class UpgradeTests(unittest.TestCase):
         self.wheel = self.tmp / "amused-1.whl"
         self.wheel.write_text("fake wheel")
 
-    def run_upgrade(self, wheel=None, operator=OPERATOR, deadline="3", **kw):
-        env = {**os.environ,
+    def run_upgrade(self, wheel=None, operator=OPERATOR, deadline="3", extra_env=None, **kw):
+        env = {**os.environ, **(extra_env or {}),
                "PATH": f"{self.stubs}:/usr/bin:/bin",
                "AMUSED_UPGRADE_ROOT": str(self.root),
                "AMUSED_UPGRADE_SERVICE_USER": OPERATOR,
@@ -365,9 +378,116 @@ exit 0
         bad.write_text("x")
         result = self.run_upgrade(bad)
         self.assertEqual(result.returncode, 1)
+        self.assertIn("not changed", result.stderr)
+        self.assertFalse((self.root / "state" / "stopped-amused.service").exists())
+        self.assertEqual(self.installed(), "amused-0.whl")
+        self.assertTrue((self.root / "state" / "active-amused.service").exists())
+
+    def test_partial_live_install_restores_environment(self):
+        bad = self.tmp / "amused-badinstall-9.whl"
+        bad.touch()
+        result = self.run_upgrade(bad)
+        self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("restored", result.stderr)
         self.assertEqual(self.installed(), "amused-0.whl")
         self.assertTrue((self.root / "state" / "active-amused.service").exists())
+
+    def test_wheel_changes_git_revision_at_same_version_and_rolls_back(self):
+        # Use real uv with a local Git remote and a directory of wheels. The
+        # service fixture continues to supply the CLI used for health checks.
+        real_uv = shutil.which("uv")
+        self.assertIsNotNone(real_uv)
+        (self.stubs / "uv").unlink()
+        (self.stubs / "uv").symlink_to(real_uv)
+        wheels = self.tmp / "wheels"
+        wheels.mkdir()
+        repo = self.tmp / "sdk"
+        env = {"UV_CACHE_DIR": str(self.tmp / "uv-cache"), "UV_NO_INDEX": "1",
+               "UV_FIND_LINKS": str(wheels), "UV_NO_CONFIG": "1", "UV_OFFLINE": "1",
+               "UV_PYTHON_DOWNLOADS": "never", "GIT_ALLOW_PROTOCOL": "file",
+               "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+               "TEST_SDK_REMOTE": str(repo)}
+
+        # A file:// remote remains reachable even with --offline. Remove it
+        # at service stop so the live install must use the prepared cache.
+        (self.stubs / "systemctl").rename(self.stubs / "fixture-systemctl")
+        write(self.stubs / "systemctl", '''#!/bin/sh
+set -eu
+if [ "$1" = stop ] && [ -d "$TEST_SDK_REMOTE" ]; then
+    mv -- "$TEST_SDK_REMOTE" "$TEST_SDK_REMOTE.offline"
+fi
+exec fixture-systemctl "$@"
+''')
+
+        def run(*args):
+            proc = subprocess.run(args, cwd=self.tmp, env={**os.environ, **env},
+                                  capture_output=True, text=True, timeout=30)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            return proc.stdout.strip()
+
+        def project(path, name, version, dependencies=(), module=""):
+            write(path / "pyproject.toml",
+                  '[build-system]\nrequires = ["uv_build"]\nbuild-backend = "uv_build"\n'
+                  f'[project]\nname = "{name}"\nversion = "{version}"\n'
+                  f'dependencies = {json.dumps(dependencies)}\n', 0o644)
+            write(path / "src" / name / "__init__.py", module, 0o644)
+
+        run("git", "init", "-q", repo)
+
+        def sdk_revision(label):
+            project(repo / "linux", "musegadget", "0.1.0", ["fitted>=1"],
+                    f'REVISION = "{label}"\n')
+            run("git", "-C", repo, "add", "linux")
+            run("git", "-C", repo, "-c", "user.name=Fixture", "-c",
+                "user.email=fixture@example.invalid", "commit", "-qm", label)
+            return run("git", "-C", repo, "rev-parse", "HEAD")
+
+        old, new = sdk_revision("old"), sdk_revision("new")
+
+        def app_wheel(revision):
+            app = self.tmp / "app"
+            sdk = f"musegadget @ git+{repo.as_uri()}@{revision}#subdirectory=linux"
+            project(app, "amused", "1", [sdk])
+            run(real_uv, "build", "--wheel", "--out-dir", wheels, app)
+            wheel, = wheels.glob("amused-*.whl")
+            return wheel
+
+        live = self.root / "opt" / "amused"
+        python = live / "bin" / "python"
+        python.unlink()
+        run(sys.executable, "-m", "venv", "--without-pip", live)
+        fitted = self.tmp / "fitted"
+        project(fitted, "fitted", "1")
+        run(real_uv, "build", "--wheel", "--out-dir", wheels, fitted)
+        run(real_uv, "pip", "install", "--python", python, app_wheel(old))
+        project(fitted, "fitted", "2")
+        run(real_uv, "build", "--wheel", "--out-dir", wheels, fitted)
+        wheel = app_wheel(new)
+
+        def check_environment(path, revision, label):
+            packages, = path.glob("lib/python*/site-packages")
+            direct_url = packages / "musegadget-0.1.0.dist-info" / "direct_url.json"
+            self.assertEqual(json.loads(direct_url.read_bytes())["vcs_info"]["commit_id"], revision)
+            module = packages / "musegadget" / "__init__.py"
+            self.assertEqual(module.read_text(), f'REVISION = "{label}"\n')
+            self.assertEqual(module.stat().st_mode & 0o777, 0o644)
+            self.assertEqual(list(packages.glob("fitted-*.dist-info")),
+                             [packages / "fitted-1.dist-info"])
+
+        (live / "installed.txt").write_text("nogrant")
+        failed = self.run_upgrade(wheel, deadline="1", extra_env=env, umask=0o077)
+        self.assertEqual(failed.returncode, 1, failed.stderr)
+        self.assertIn("health-check", failed.stderr)
+        check_environment(live, old, "old")
+        rejected, = live.parent.glob(".amused-upgrade.*/failed-env")
+        check_environment(rejected, new, "new")
+
+        repo.with_suffix(".offline").rename(repo)
+        (live / "installed.txt").write_text("ok")
+        result = self.run_upgrade(wheel, extra_env=env, umask=0o077)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        check_environment(live, new, "new")
+        check_environment(live.parent / "amused-previous", old, "old")
 
     def test_failed_health_rolls_back_env_and_new_grant(self):
         bad = self.tmp / "amused-badhealth-9.whl"

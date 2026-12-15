@@ -95,12 +95,18 @@ python tests/acceptance/p4_provider.py --live --node-id "$node_id" \
 
 ## Upgrade a paired host and verify the installed package
 
-Run the upgrade as the login account already selected for the shell runner. It uses the existing `/opt/amused` environment, keeps a rollback copy, and restarts the broker. It requires administrator access, `uv`, and Linux `setfacl`.
+Run the upgrade as the login account already selected for the shell runner. It requires administrator access, Git, `uv`, Linux `setfacl`, and access to the wheel’s pinned dependencies. The helper prepares the packages while the broker is running. It then stops the broker, installs from the prepared cache, and checks that the same node registers again. The rollback copy includes the daemon and its SDK.
 
-For a downloaded wheel, pass its path to the installed upgrade script. Older installations can use `systemd/upgrade-paired-host` from the matching release source archive.
+The upgrade helper verifies that the same stored node ID registers before and after installation. This includes `homelink-*` IDs. A pairing that predates stored node IDs needs a new pairing **before** the upgrade. If the helper already attempted the upgrade, confirm that it restored the previous release. On that release, stop the daemon, back up its private state directory and move `pairing.json` to private storage outside the directory. Pair again locally or over SSH with the previous release, restart the daemon, and confirm it reports `registered`. Then run the upgrade helper. It preserves the ID issued during that pairing.
+
+Use `systemd/upgrade-paired-host` from the release you are installing. Older copies install the AMuseD wheel alone and leave the previous Gadget SDK in place. For a downloaded wheel, use `unzip` to extract its matching script.
 
 ```sh
-sudo bash /opt/amused/share/amused/systemd/upgrade-paired-host ./amused-0.2.0-py3-none-any.whl "$(id -un)"
+wheel=./amused-0.3.0-py3-none-any.whl
+upgrade_dir="$(mktemp -d)"
+unzip -p "$wheel" '*/share/amused/systemd/upgrade-paired-host' > "$upgrade_dir/upgrade-paired-host" &&
+  sudo bash "$upgrade_dir/upgrade-paired-host" "$wheel" "$(id -un)" &&
+  rm -- "$upgrade_dir/upgrade-paired-host" && rmdir -- "$upgrade_dir"
 ```
 
 To build the wheel locally, run the following from the daemon checkout or extracted source root.
@@ -123,7 +129,7 @@ If the installer reports an error, read its rollback status first. To restore a 
 
 ## Install on a pairing host
 
-For a first installation, use a Linux systemd host with Python 3.11 or newer, Git, uv and `setfacl`. For local pairing, install BlueZ and the distribution's Python D-Bus and GObject bindings. Use the system Python so pairing can load those bindings. Every Muse context able to invoke this gadget can use the selected login account's shell. [Service accounts and permissions](systemd/README.md) · [Linux Gadget SDK](https://github.com/facebookincubator/muse-gadget-sdk/blob/a5f809f621c4cbdbd37336fe17e7cdb74cebf3fe/linux/README.md)
+For a first installation, use a Linux systemd host with Python 3.11 or newer, Git, uv and `setfacl`. For local pairing, install BlueZ and the distribution's Python D-Bus and GObject bindings. Use the system Python so pairing can load those bindings. Every Muse context able to invoke this gadget can use the selected login account's shell. [Service accounts and permissions](systemd/README.md) · [Linux Gadget SDK](https://github.com/facebookincubator/muse-gadget-sdk/blob/6a1630e38ee1444b648beea70b02a2ef10bc9ac1/linux/README.md)
 
 Download the AMuseD wheel from [GitHub Releases](https://github.com/olafgrette/amused/releases). The `amused` distribution on PyPI belongs to a separate project. Run these commands from the directory containing the downloaded wheel, as the login user selected for the shell.
 
@@ -131,7 +137,7 @@ Download the AMuseD wheel from [GitHub Releases](https://github.com/olafgrette/a
 login_account="$(id -un)"
 sudo useradd --system --user-group --home-dir /var/lib/amused --no-create-home --shell /usr/sbin/nologin amused
 sudo sh -c 'umask 022; exec uv venv --python /usr/bin/python3 --system-site-packages /opt/amused'
-sudo sh -c 'umask 022; exec uv pip install --no-cache --link-mode copy --python /opt/amused/bin/python "$1"' sh ./amused-0.2.0-py3-none-any.whl
+sudo sh -c 'umask 022; exec uv pip install --no-cache --link-mode copy --python /opt/amused/bin/python "$1"' sh ./amused-0.3.0-py3-none-any.whl
 sudo -u amused /opt/amused/bin/amused sdk list --json
 unit_dir=/opt/amused/share/amused/systemd
 sudo install -m 0644 "$unit_dir/amused.service" "$unit_dir/amused-shell@.socket" "$unit_dir/amused-shell@.service" /etc/systemd/system/
@@ -142,7 +148,7 @@ sudo -u amused /opt/amused/bin/amused pair
 
 For a source installation, unpack the source archive or use the daemon checkout. In its root, use `sudo sh -c 'umask 022; export UV_PROJECT_ENVIRONMENT=/opt/amused; exec uv sync --no-cache --link-mode copy --locked --no-dev --no-editable'` for the package installation step. Both routes install the Muse Gadget SDK from the Git revision declared in `pyproject.toml`.
 
-Pair from the Muse phone app when the CLI displays the BLE name. The CLI prompts for the SDK token with input hidden on first use. The daemon picks up the saved pairing. Run the status command until it reports `registered`, record the node ID, then restart the daemon.
+Pair from the Muse phone app when the CLI displays the BLE name. The CLI prompts for the SDK token with input hidden on first use. If the account has multiple VMs, select the desired VM in the app before pairing. The daemon uses that VM while it is available, then falls back to the account default or the first listed VM. Run the status command until it reports `registered`, record the node ID, then restart the daemon.
 
 ```sh
 sudo -u amused /opt/amused/bin/amused status
@@ -162,7 +168,7 @@ Use an SSH login with a verified target host key and permission to run `sudo -n 
 amused pair --remote USER@TARGET
 ```
 
-If the target needs an SDK token, enter it at the hidden laptop prompt. The CLI sends it over SSH. The target checks the token format and saves it in `/var/lib/amused/sdk_token`, owned by `amused` with mode `0600`. Muse checks the credential during pairing. For unattended setup or a v0.1.0 target, provision that file before running the command.
+If the target needs an SDK token, enter it at the hidden laptop prompt. The CLI sends it over SSH. The target checks the token format and saves it in `/var/lib/amused/sdk_token`, owned by `amused` with mode `0600`. Muse checks the credential during pairing. For unattended setup, provision that file before running the command.
 
 Keep the attempt ID printed by the CLI. Select the displayed Bluetooth device in the Muse app near the laptop. The laptop keeps the target's temporary credentials under `${XDG_STATE_HOME:-~/.local/state}/amused/commissioning/ATTEMPT_ID` until it confirms the import. The target's daemon handles token rotation and registration. Registration may still be pending when the CLI confirms the commit.
 
@@ -174,6 +180,8 @@ If the SSH connection drops, resume the same attempt from the laptop. The target
 amused pair --remote USER@TARGET --resume ATTEMPT_ID
 ```
 
+After upgrading both ends, resume an existing attempt with its original ID. A saved pairing for a `homelink-*` reservation can still be imported. If Bluetooth setup has yet to start for that reservation, release it and start a fresh attempt to obtain a `gadget-*` ID.
+
 If the laptop lost the issued record and the target still reports a pending attempt, the device may exist only in Muse. Remove that orphan in the app before commissioning again. Use `amused pair --remote USER@TARGET --release ATTEMPT_ID` to release the target's pending reservation. A status of `unknown` can precede a delayed reserve request. Keep the attempt ID and check the same target again before treating the reservation as released.
 
 If the target reports that another process owns its pairing state, resume with the same attempt ID after that process finishes. If Muse rejects the target's SDK token, release that attempt with `--release ATTEMPT_ID`. To enter a replacement at the laptop prompt, remove the rejected `/var/lib/amused/sdk_token` on the unpaired target and run `amused pair --remote USER@TARGET` again. For a provisioned token, correct the credential at its source before retrying.
@@ -181,6 +189,8 @@ If the target reports that another process owns its pairing state, resume with t
 Back up the target's private state directory as a unit. Its commissioning history belongs to the identity that issued its receipts. When restoring, use `identity.json`, `pairing.json` (if present) and `commissioning.json` from the same backup. A target with a different identity needs its own state directory.
 
 ## Failure recovery
+
+If pairing reports interrupted SDK state, stop the daemon and any active pairing process. Back up the private state directory before moving any files. For SSH commissioning, first resume the original attempt on the laptop. For local pairing, keep the interrupted files with the backup, move them out of the state directory, then start a new pairing. Check the Muse app for an earlier gadget registration from the interrupted setup.
 
 If Muse rejects the SDK token during pairing, run `amused pair` with a replacement. The command preserves an existing pairing. If `amused status` reports a credential write error after rotation, restore write access or free disk space while the daemon is running. It holds the new credentials in memory and retries the save under the pairing lock. A forced kill or power loss during that interval can require pairing again.
 

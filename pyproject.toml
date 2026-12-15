@@ -4,14 +4,14 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "amused"
-version = "0.2.0"
+version = "0.3.0"
 description = "Linux host daemon for Muse Gadget"
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 requires-python = ">=3.11"
 dependencies = [
-    "musegadget @ git+https://github.com/facebookincubator/muse-gadget-sdk.git@a5f809f621c4cbdbd37336fe17e7cdb74cebf3fe#subdirectory=linux",
+    "musegadget @ git+https://github.com/facebookincubator/muse-gadget-sdk.git@6a1630e38ee1444b648beea70b02a2ef10bc9ac1#subdirectory=linux",
 ]
 
 [project.urls]

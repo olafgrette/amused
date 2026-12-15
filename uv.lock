@@ -4,14 +4,14 @@ requires-python = ">=3.11"
 
 [[package]]
 name = "amused"
-version = "0.2.0"
+version = "0.3.0"
 source = { editable = "." }
 dependencies = [
     { name = "musegadget" },
 ]
 
 [package.metadata]
-requires-dist = [{ name = "musegadget", git = "https://github.com/facebookincubator/muse-gadget-sdk.git?subdirectory=linux&rev=a5f809f621c4cbdbd37336fe17e7cdb74cebf3fe" }]
+requires-dist = [{ name = "musegadget", git = "https://github.com/facebookincubator/muse-gadget-sdk.git?subdirectory=linux&rev=6a1630e38ee1444b648beea70b02a2ef10bc9ac1" }]
 
 [[package]]
 name = "cffi"
@@ -183,7 +183,7 @@ wheels = [
 [[package]]
 name = "musegadget"
 version = "0.1.0"
-source = { git = "https://github.com/facebookincubator/muse-gadget-sdk.git?subdirectory=linux&rev=a5f809f621c4cbdbd37336fe17e7cdb74cebf3fe#a5f809f621c4cbdbd37336fe17e7cdb74cebf3fe" }
+source = { git = "https://github.com/facebookincubator/muse-gadget-sdk.git?subdirectory=linux&rev=6a1630e38ee1444b648beea70b02a2ef10bc9ac1#6a1630e38ee1444b648beea70b02a2ef10bc9ac1" }
 dependencies = [
     { name = "cryptography" },
     { name = "websockets" },
